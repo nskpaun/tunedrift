@@ -1,0 +1,9 @@
+[
+  "Cargo.toml",
+  "app.txt",
+  "manifest.txt",
+  "src/catalog.rs",
+  "src/library.rs",
+  "src/main.rs",
+  "src/playback.rs"
+]

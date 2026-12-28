@@ -17,3 +17,7 @@ Tune Drift keeps downloads in its own library. It cannot browse files saved by o
 ## Permissions
 
 Tune Drift needs network access for discovery and downloads, and audio output for playback. No recordings are bundled with the app.
+
+## Build from source
+
+Use a Violet Agent Rust workspace with the Violet SDK and the offline Symphonia MP3, WAV and PCM dependencies. Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` in that workspace. From the workspace root, run `./build tunedrift`. Install the resulting program through Violet Agent with the permission manifest intact.
