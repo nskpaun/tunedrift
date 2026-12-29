@@ -25,9 +25,14 @@ pub fn tracks() -> io::Result<Vec<Track>> {
             continue;
         }
         let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let orchard = ["01 Glass Orchard", "02 Neon Koi", "03 Velvet Static", "04 Paper Lanterns",
+            "05 Hyperbloom", "06 Sugar Circuit", "07 Moth Logic", "08 Kintsugi", "09 Afterglow Arcade", "10 Halcyon Drift"];
+        let creator = if orchard.contains(&title.as_str()) && path.with_extension("jpg").is_file() {
+            "Swim Club · Glass Orchard".to_owned()
+        } else { format!("On this phone · {}", kind.to_ascii_uppercase()) };
         tracks.push(Track {
             title,
-            creator: format!("On this phone · {}", kind.to_ascii_uppercase()),
+            creator,
             duration: 0,
             source: Source::Local(path),
         });

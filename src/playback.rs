@@ -28,6 +28,7 @@ struct Control {
     stop: AtomicBool,
     pause: AtomicBool,
     frames: AtomicU64,
+    peaks: Mutex<std::collections::VecDeque<u16>>,
 }
 
 pub struct Playback {
@@ -77,6 +78,14 @@ impl Playback {
             }
             _ => {}
         }
+    }
+
+    pub fn peaks(&self) -> [u16; 39] {
+        let mut values = [0; 39];
+        let history = self.control.peaks.lock().unwrap();
+        let offset = values.len() - history.len();
+        for (i, &peak) in history.iter().enumerate() { values[offset + i] = peak; }
+        values
     }
 
     pub fn elapsed(&self) -> u64 {
@@ -209,6 +218,11 @@ fn play(source: &Source, control: &Control, send: &mpsc::Sender<Update>) -> Resu
                 ready = true;
             }
             if !write_pcm(&mut audio, &samples, control)? { break; }
+            let peak = samples.chunks_exact(2)
+                .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap_or(0);
+            let mut history = control.peaks.lock().unwrap();
+            if history.len() == 39 { history.pop_front(); }
+            history.push_back(peak);
         }
     }
     Ok(())

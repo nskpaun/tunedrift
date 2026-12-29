@@ -5,6 +5,7 @@
 //! Download link accepts a direct URL the owner has permission to save and validates the audio.
 //! Downloads live in Tune Drift's private storage and are listed from disk at launch.
 
+mod stage;
 mod catalog;
 mod library;
 mod playback;
@@ -68,6 +69,7 @@ struct App {
     retry_after: Option<Instant>,
     note: Option<&'static str>,
     current: Option<Track>,
+    cover: Option<stage::Photo>,
     successor: Option<Source>,
     skipped: Option<String>,
     player: Option<Playback>,
@@ -229,7 +231,7 @@ impl App {
         }
         if let Some(player) = self.player.as_mut() {
             let changed = player.update();
-            dirty |= changed;
+            dirty |= changed || (self.detail == Detail::Recording && player.state == State::Playing);
             let elapsed = player.elapsed() / 1000;
             if elapsed != self.elapsed_seconds {
                 self.elapsed_seconds = elapsed;
@@ -316,6 +318,7 @@ impl App {
         self.confirm_remove = false;
         self.remove_failed = false;
         self.elapsed_seconds = 0;
+        self.cover = self.track().and_then(|t| stage::local(&t.source));
         self.player = self.track().cloned().map(Playback::start);
     }
 
@@ -362,6 +365,7 @@ impl App {
                 } else {
                     self.play(index);
                 }
+                self.detail = Detail::Recording;
             }
             Action::Details if self.track().is_some() => self.detail = Detail::Recording,
             Action::Back => {
@@ -391,7 +395,6 @@ impl App {
             Action::More if self.shelf().offset + PAGE_SIZE < self.shelf().tracks.len() => self.releases.offset += PAGE_SIZE,
             Action::More => self.discover(self.shelf().next_page.max(1)),
             Action::Next if self.upcoming().is_some() => {
-                self.detail = Detail::None;
                 self.failures = 0;
                 self.skipped = None;
                 if let Some(index) = self.next_index() { self.play(index); }
@@ -431,7 +434,7 @@ impl App {
         }
         if self.detail == Detail::Recording {
             if (12.0..348.0).contains(&x) && (90.0..146.0).contains(&y) { return Some(Action::LikeCurrent); }
-            if (12.0..348.0).contains(&x) && (454.0..517.0).contains(&y) {
+            if (12.0..348.0).contains(&x) && (512.0..570.0).contains(&y) {
                 return match &self.track()?.source {
                     Source::Freesound { .. } if self.download.is_none() => Some(Action::SaveRecording),
                     Source::Local(_) => Some(Action::RemoveRecording),
@@ -490,7 +493,7 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
     st::page(canvas);
     let title = match app.detail {
         Detail::None => TITLE,
-        Detail::Recording => "Recording",
+        Detail::Recording => "Now playing",
         Detail::Link => "Download link",
     };
     st::name(canvas, fonts, title, st::NAME_TOP);
@@ -516,21 +519,24 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
         if let Some(track) = app.track() {
             let liked = app.is_favorite(track);
             key(canvas, fonts, [12., 90., 336., 56.], if liked { "Remove from favorites" } else { "Add to favorites" }, liked, pressed(Action::LikeCurrent));
-            st::row(canvas, fonts, 152.0, 86.0, &track.title, &track.creator, st::TILE_INK, 0.0, 0.0);
+            let club = matches!(track.source, Source::Audius { .. }) || track.creator == "Swim Club · Glass Orchard";
+            stage::show(canvas, app.cover.as_ref(), app.player.as_ref(), club);
             if let Source::Freesound { id, .. } = &track.source {
-                st::row(canvas, fonts, 244.0, 86.0, "CC0 1.0", "Shared under a public domain dedication", st::TILE_INK, 0.0, 0.0);
-                st::row(canvas, fonts, 336.0, 86.0, "Freesound via Openverse", &format!("freesound.org/s/{id}"), st::TILE_INK, 0.0, 0.0);
+                st::words(canvas, fonts, &format!("CC0 · freesound.org/s/{id}"), 20., 569., 320., st::INK);
                 if app.download.is_none() {
-                    key(canvas, fonts, [12.0, 454.0, 336.0, 63.0], "Save for offline", false, pressed(Action::SaveRecording));
+                    key(canvas, fonts, [12.0, 512.0, 336.0, 54.0], "Save for offline", false, pressed(Action::SaveRecording));
                 }
-                download_status(canvas, fonts, app, 530.0);
+                download_status(canvas, fonts, app, 569.0);
             } else if let Source::Audius { .. } = &track.source {
-                st::row(canvas, fonts, 244.0, 86.0, "Streaming on Audius", "audius.co/swimclub", st::TILE_INK, 0.0, 0.0);
+                st::row(canvas, fonts, 508.0, 82.0, "Swim Club on Audius", "audius.co/swimclub", st::TILE_INK, 0.0, 0.0);
             } else {
+                if club && !app.remove_failed {
+                    st::words(canvas, fonts, "Swim Club  /  Glass Orchard", 24., 569., 312., st::INK);
+                }
                 let word = if app.confirm_remove { "Confirm remove download" } else { "Remove download" };
-                key(canvas, fonts, [12.0, 454.0, 336.0, 63.0], word, false, pressed(Action::RemoveRecording));
+                key(canvas, fonts, [12.0, 512.0, 336.0, 54.0], word, false, pressed(Action::RemoveRecording));
                 if app.remove_failed {
-                    st::words(canvas, fonts, "Couldn’t remove this file.", 26.0, 530.0, 308.0, st::TILE_INK);
+                    st::words(canvas, fonts, "Couldn’t remove this file.", 26.0, 569.0, 308.0, st::TILE_INK);
                 }
             }
         }
@@ -565,8 +571,7 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
                 else { app.note.unwrap_or("Swim Club on Audius") };
             st::words(canvas, fonts, caption, st::EDGE + st::IN, 246.0, 306.0, st::TILE_INK);
             if shelf.tracks.is_empty() {
-                let line = if app.loading.is_some() { "Looking for music…" } else { "Discover new music" };
-                st::row(canvas, fonts, ROW_TOP, 86.0, line, "Public releases · No login needed", st::TILE_INK, 0.0, 0.0);
+                stage::banner(canvas, 277);
                 if app.loading.is_none() {
                     key(canvas, fonts, [16.0, 414.0, 328.0, 63.0], if shelf.next_page > 1 { "More releases" } else { "Check for releases" }, app.track().is_none(), pressed(Action::Discover));
                 }
@@ -685,6 +690,8 @@ fn main() {
         }
         let timeout = if entering_link {
             Duration::from_millis(35)
+        } else if focused && app.detail == Detail::Recording && app.player.as_ref().is_some_and(|p| p.state == State::Playing) {
+            Duration::from_millis(55)
         } else if app.download.is_some() || app.loading.is_some() || app.player.as_ref().is_some_and(|player| matches!(player.state, State::Loading | State::Playing)) {
             Duration::from_millis(100)
         } else {

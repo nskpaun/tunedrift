@@ -28,3 +28,20 @@ Open **Discover** or tap **Refresh** after Audius finishes processing and indexi
 ## Build the phone app
 
 Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` in a Violet Agent Rust workspace. Run `./build tunedrift` there, or use Violet Agent's Rust app builder. Install through Violet Agent with the net and audio-out permissions intact. Run `cargo test -p tunedrift` from the workspace with a host Rust compiler. The phone package does not include the Mac app, models, profile artwork or recordings.
+
+## Albums in Studio
+
+Album mode starts with an editable six-track example. Enter the album title, shared sound, key and length, then add one line per song in the form `Title | Arrangement notes | BPM`. You can leave off the tempo or both optional fields. For English vocals, separate each song's lyrics with a line containing just `---`.
+
+**Generate album** saves the track plan to `album.json` and renders up to 30 songs sequentially, with distinct seeds. Reusing a title creates a new folder. Stopping or encountering an error leaves completed tracks intact. Use **Single** to make one song. The Recordings menu switches between albums and Singles. Command-click individual songs or use **Select all** before opening Audius. Finder selects just the MP3s, leaving the adjacent artwork available to add manually.
+
+For an existing local PR 906 project, `python3 studio/import_orchard.py` copies the ten tracks and matching covers from `~/rose-music-songs` into the Glass Orchard album. It verifies the originals against the copies. The music and per-track artwork stay outside Git.
+
+On Violet, tap a recording to open Now Playing. The bars show recent PCM peaks and freeze when paused. Local MP3s can have a matching JPEG with the same filename stem. The Swim Club banner and profile picture are packaged with the player.
+
+To test the queue without loading model weights, run these commands in `studio/` after building the app. The test uses the ACE-Step Python environment and a temporary renderer.
+
+```sh
+xcrun swiftc -D STUDIO_TEST -parse-as-library Studio.swift QueueTests.swift -o build/queue-tests
+build/queue-tests
+```

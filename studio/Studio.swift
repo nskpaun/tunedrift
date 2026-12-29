@@ -12,10 +12,30 @@ struct Song: Codable {
 }
 
 @MainActor final class Studio: ObservableObject {
-    let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Music/Tune Drift")
+    let folder: URL
+    let renderer: URL
     @Published var song = Song()
     @Published var tracks: [URL] = []
-    @Published var selection: URL?
+    @Published var selection = Set<URL>()
+    @Published var albums: [String] = []
+    @Published var shelf = "Glass Orchard"
+    @Published var albumMode = true
+    @Published var plan = """
+    First Light | Sparse harmonic intro, slowly build | 96
+    Low Tide | Interlocking muted guitars and bass | 110
+    Poolside | Bright syncopated chorus, layered hooks | 126
+    Rip Current | Driving double-time breakdown | 146
+    Night Swim | Dreamy half-time groove | 88
+    Afterglow | Reprise the opening textures, warm finale | 108
+    """
+    var queue: [Song] = []
+    var total = 0
+    var destination: URL!
+    var cancelled = false
+    var chosen: [URL] { tracks.filter { selection.contains($0) } }
+    var lines: [String] { plan.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    var base: URL { shelf.isEmpty ? folder : folder.appendingPathComponent(shelf) }
+
     @Published var status = "Ready to compose"
     @Published var running = false
     @Published var player: AVAudioPlayer?
@@ -23,21 +43,75 @@ struct Song: Codable {
     var log: URL?
     var started = Date()
 
-    init() { refresh() }
+    init(folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Music/Tune Drift"),
+         renderer: URL = Bundle.main.url(forResource: "render", withExtension: "py")!) {
+        self.folder = folder
+        self.renderer = renderer
+        refresh()
+    }
 
     func refresh() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey])) ?? []
-        tracks = files.filter { $0.pathExtension == "mp3" }.sorted {
-            func date(_ url: URL) -> Date {
-                (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            }
-            return date($0) > date($1)
-        }
-        if selection == nil { selection = tracks.first }
+        let fm = FileManager.default
+        let children = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
+        albums = children.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .map { $0.lastPathComponent }.sorted()
+        if !albums.contains(shelf) { shelf = "" }
+        tracks = ((try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "mp3" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        selection.formIntersection(tracks)
+        if selection.isEmpty, let first = tracks.first { selection = [first] }
     }
 
     func generate() {
         guard !running else { return }
+        cancelled = false
+        destination = folder
+        queue = [song]
+        if albumMode {
+            let name = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.hasPrefix("."), !name.contains("/"), !name.isEmpty, (1...30).contains(lines.count) else {
+                status = "Choose an album name without slashes and enter 1–30 tracks."
+                return
+            }
+            let verses = song.lyrics.components(separatedBy: "\n---\n")
+            if !song.lyrics.isEmpty && (verses.count != lines.count || verses.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })) {
+                status = "Separate each song’s lyrics with a line containing ---"
+                return
+            }
+            queue = []
+            for (i,line) in lines.enumerated() {
+                let parts = line.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+                let tempo = parts.count > 2 ? Int(parts[2]) : song.bpm
+                guard parts.count <= 3, !parts[0].isEmpty, let tempo, (40...220).contains(tempo) else {
+                    status = "Check track \(i+1). Use Title | Direction | BPM (40–220)."
+                    return
+                }
+                var track = song
+                track.title = String(format: "%02d ", i+1) + parts[0]
+                track.prompt += " " + (parts.count > 1 ? parts[1] : parts[0])
+                track.seed = (song.seed + i) % 2147483648
+                track.bpm = tempo
+                track.lyrics = song.lyrics.isEmpty ? "" : verses[i]
+                queue.append(track)
+            }
+            var suffix = 1
+            destination = folder.appendingPathComponent(name)
+            while FileManager.default.fileExists(atPath: destination.path) {
+                suffix += 1
+                destination = folder.appendingPathComponent("\(name) (\(suffix))")
+            }
+            do {
+                try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                try JSONEncoder().encode(queue).write(to: destination.appendingPathComponent("album.json"))
+            } catch { status = error.localizedDescription; return }
+        }
+        total = queue.count
+        renderNext()
+    }
+
+    func renderNext() {
+        let track = queue.removeFirst()
         let job = Process()
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("ACE-Step-1.5")
         job.currentDirectoryURL = root
@@ -51,25 +125,31 @@ struct Song: Codable {
         let output = folder.appendingPathComponent(".\(id).log")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try JSONEncoder().encode(song).write(to: input)
+            try JSONEncoder().encode(track).write(to: input)
             try Data().write(to: output)
             log = output
             let handle = try FileHandle(forWritingTo: output)
             job.standardOutput = handle
             job.standardError = handle
-            job.arguments = [Bundle.main.url(forResource: "render", withExtension: "py")!.path, input.path, folder.path]
+            job.arguments = [renderer.path, input.path, destination.path]
             job.terminationHandler = { child in
                 DispatchQueue.main.async {
                     try? FileManager.default.removeItem(at: input)
                     self.running = false
                     self.process = nil
+                    self.shelf = self.destination == self.folder ? "" : self.destination.lastPathComponent
                     self.refresh()
                     if child.terminationStatus == 0 {
-                        self.selection = self.tracks.first
+                        self.selection = Set(self.tracks.filter { $0.deletingPathExtension().lastPathComponent.hasSuffix(" - \(track.seed)") })
                         self.status = "Saved to Music / Tune Drift"
                         self.song.seed = Int.random(in: 1...99999999)
                         try? FileManager.default.removeItem(at: output)
                         self.log = nil
+                        if !self.cancelled && !self.queue.isEmpty {
+                            self.renderNext()
+                        } else if self.total > 1 {
+                            self.status = self.cancelled ? "Album stopped" : "Album saved · \(self.total) tracks"
+                        }
                     } else {
                         self.status = child.terminationReason == .uncaughtSignal ? "Render stopped" : "Render failed. Open the log for details."
                     }
@@ -79,7 +159,7 @@ struct Song: Codable {
             process = job
             started = Date()
             running = true
-            status = "Rendering locally"
+            status = "Rendering \(total - queue.count) of \(total) · \(track.title)"
         } catch {
             try? FileManager.default.removeItem(at: input)
             status = error.localizedDescription
@@ -95,18 +175,18 @@ struct Song: Codable {
         } catch { status = error.localizedDescription }
     }
 
-    func upload(_ file: URL) {
+    func upload(_ files: [URL]) {
         player?.stop()
         objectWillChange.send()
         let url = URL(string: "https://audius.co/upload")!
         let desktop = NSWorkspace.shared
-        let reveal = { desktop.activateFileViewerSelecting([file]) }
+        let reveal = { desktop.activateFileViewerSelecting(files) }
         if let chrome = desktop.urlForApplication(withBundleIdentifier: "com.google.Chrome") {
             desktop.open([url], withApplicationAt: chrome, configuration: .init()) { _,_ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { reveal() }
             }
         } else { desktop.open(url); reveal() }
-        status = "Drag the selected MP3 into Audius and publish as @swimclub."
+        status = "Drag the selected audio into Audius and publish as @swimclub."
     }
 }
 
@@ -130,16 +210,25 @@ struct Desk: View {
                     Text("STUDIO").tracking(2).foregroundStyle(aqua).font(.caption.bold())
                 }
                 Divider()
-                TextField("Track title", text: $model.song.title).font(.title2.bold()).textFieldStyle(.plain)
+                Picker("Project", selection: $model.albumMode) {
+                    Text("Album").tag(true)
+                    Text("Single").tag(false)
+                }.pickerStyle(.segmented).labelsHidden().disabled(model.running)
+                TextField(model.albumMode ? "Album title" : "Track title", text: $model.song.title).font(.title2.bold()).textFieldStyle(.plain)
                 label("Sound & arrangement")
                 TextEditor(text: $model.song.prompt).font(.body).frame(height: 84).padding(6)
                     .scrollContentBackground(.hidden).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                if model.albumMode {
+                    HStack { label("Tracklist · \(model.lines.count)"); Spacer(); Text("Title | Direction | BPM").font(.caption).foregroundStyle(.secondary) }
+                    TextEditor(text: $model.plan).font(.system(size: 12, design: .monospaced)).frame(height: 116)
+                        .scrollContentBackground(.hidden).padding(7).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
                 Picker("Arrangement", selection: $vocals) {
                     Text("Instrumental").tag(false)
                     Text("English vocals").tag(true)
                 }.labelsHidden().pickerStyle(.segmented)
                 if vocals {
-                    label("Your lyrics")
+                    label(model.albumMode ? "Lyrics · separate songs with --- on its own line" : "Your lyrics")
                     TextEditor(text: $model.song.lyrics).frame(height: 65).padding(5)
                         .scrollContentBackground(.hidden).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
@@ -179,13 +268,13 @@ struct Desk: View {
                     if let log = model.log { Button("Log") { NSWorkspace.shared.open(log) } }
                 }
                 if model.running {
-                    HStack { ProgressView().controlSize(.small); Button("Stop render") { model.process?.terminate() } }
+                    HStack { ProgressView().controlSize(.small); Button("Stop render") { model.cancelled = true; model.process?.terminate() } }
                 } else {
                     Button {
                         if !vocals { model.song.lyrics = "" }
                         model.generate()
                     } label: {
-                        Label("Generate song", systemImage: "waveform").font(.headline).frame(maxWidth: .infinity).padding(7)
+                        Label(model.albumMode ? "Generate album · \(model.lines.count) tracks" : "Generate song", systemImage: "waveform").font(.headline).frame(maxWidth: .infinity).padding(7)
                     }.buttonStyle(.plain).foregroundStyle(.black).padding(.vertical, 5)
                         .background(aqua, in: Capsule())
                         .disabled([model.song.title, model.song.prompt, vocals ? model.song.lyrics : "ok"].contains {
@@ -193,12 +282,21 @@ struct Desk: View {
                         } || !(0...2147483647).contains(model.song.seed))
                 }
                 Text("ACE-Step 1.5 XL Turbo   ·   MLX 1.7B   ·   8 steps   ·   4/4").font(.caption.monospaced()).foregroundStyle(.secondary)
-            }.padding(28).frame(minWidth: 465)
+            }.padding(28).frame(minWidth: 530)
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("Recordings").font(.title2.bold())
                     Spacer()
                     Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                }
+                Picker("Library", selection: $model.shelf) {
+                    Text("Singles").tag("")
+                    ForEach(model.albums, id: \.self) { Text($0).tag($0) }
+                }.labelsHidden().onChange(of: model.shelf) { _,_ in model.refresh() }
+                HStack {
+                    label("\(model.selection.count) of \(model.tracks.count) selected")
+                    Spacer()
+                    Button("Select all") { model.selection = Set(model.tracks) }
                 }
                 if model.tracks.isEmpty {
                     Spacer()
@@ -206,45 +304,53 @@ struct Desk: View {
                     Spacer()
                 } else {
                     List(model.tracks, id: \.self, selection: $model.selection) { file in
-                        Label(file.deletingPathExtension().lastPathComponent, systemImage: "waveform")
+                        HStack {
+                            if let image = NSImage(contentsOf: file.deletingPathExtension().appendingPathExtension("jpg")) {
+                                Image(nsImage: image).resizable().frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 5))
+                            } else { Image(systemName: "waveform") }
+                            Text(file.deletingPathExtension().lastPathComponent)
+                        }
                             .lineLimit(2).padding(.vertical, 6).tag(file).onDrag { NSItemProvider(object: file as NSURL) }
                     }.scrollContentBackground(.hidden)
                     .onChange(of: model.selection) { _,_ in model.player?.stop(); model.player = nil }
                 }
-                if let file = model.selection {
+                if let file = model.chosen.first {
                     Divider()
-                    Text(file.lastPathComponent).font(.headline).lineLimit(2)
+                    Text(model.selection.count > 1 ? "Preview · " + file.lastPathComponent : file.lastPathComponent).font(.headline).lineLimit(2)
                     HStack {
                         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                             Button(model.player?.isPlaying == true ? "Pause" : "Play") { model.preview(file) }
                         }
-                        Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                        Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting(model.chosen) }
                         Button("Reuse settings") {
                             do {
                                 model.song = try JSONDecoder().decode(Song.self, from: Data(contentsOf: file.deletingPathExtension().appendingPathExtension("json")))
+                                model.albumMode = false
                                 vocals = !model.song.lyrics.isEmpty
                             } catch { model.status = "No settings for this recording." }
                         }.disabled(model.running)
                     }
                     Button { upload = true } label: {
-                        Label("Upload on Audius", systemImage: "arrow.up.right.square").frame(maxWidth: .infinity)
+                        Label("Upload \(model.selection.count) on Audius", systemImage: "arrow.up.right.square").frame(maxWidth: .infinity)
                     }.controlSize(.large)
                     .alert("Open Audius and Finder?", isPresented: $upload) {
-                        Button("Continue") { model.upload(file) }
+                        Button("Continue") { model.upload(model.chosen) }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("Drag the selected MP3 onto the upload page. Check that you’re signed in as @swimclub, then review the title, artwork and public visibility before publishing.")
+                        Text("Drag the selected files onto the upload page. Check that you’re signed in as @swimclub, then review the title, artwork and public visibility before publishing.")
                     }
                 }
                 Link("Visit @swimclub ↗", destination: URL(string: "https://audius.co/swimclub")!)
             }.padding(22).frame(width: 312).frame(maxHeight: .infinity).background(.white.opacity(0.045))
-        }.frame(minHeight: 660).background(Color(red: 0.045, green: 0.095, blue: 0.12))
+        }.frame(minHeight: 755).background(Color(red: 0.045, green: 0.095, blue: 0.12))
         .tint(aqua).preferredColorScheme(.dark)
     }
 }
 
+#if !STUDIO_TEST
 @main struct TuneDriftStudio: App {
     var body: some Scene {
         Window("Tune Drift Studio", id: "studio") { Desk() }.windowResizability(.contentMinSize)
     }
 }
+#endif

@@ -5,5 +5,8 @@
   "src/catalog.rs",
   "src/library.rs",
   "src/main.rs",
-  "src/playback.rs"
+  "src/playback.rs",
+  "src/stage.rs",
+  "src/profile.jpg",
+  "src/swim.jpg"
 ]
