@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 // Run the real process queue with a lightweight renderer and isolated library.
 @main struct QueueTests {
@@ -30,6 +31,31 @@ import Foundation
         precondition(mixed[0].key == "F# minor" && mixed[0].duration == 107)
         precondition(mixed[1].bpm == 139 && mixed[1].duration == 205)
         let studio = Studio(folder: root, renderer: script)
+        let recording = root.appendingPathComponent("silent.wav")
+        do {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+            let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 80000)!
+            samples.frameLength = samples.frameCapacity
+            samples.floatChannelData![0].update(repeating: 0, count: Int(samples.frameLength))
+            let file = try AVAudioFile(forWriting: recording, settings: format.settings)
+            try file.write(from: samples)
+        }
+        studio.loadPreview(recording)
+        let player = studio.player!
+        player.volume = 0
+        studio.seek(to: 3)
+        precondition(!player.isPlaying && abs(player.currentTime - 3) < 0.1)
+        studio.preview(recording)
+        try await Task.sleep(for: .milliseconds(200))
+        studio.seek(to: 7)
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(player.isPlaying && (7..<8).contains(player.currentTime))
+        studio.preview(recording)
+        studio.seek(to: 1)
+        precondition(!player.isPlaying && abs(player.currentTime - 1) < 0.1)
+        studio.loadPreview(nil)
+        precondition(studio.player == nil)
+        print("Seeking before playback, while playing and while paused passed")
         studio.plan = "First | Warm | 25"
         studio.generate()
         precondition(!studio.running && studio.status.contains("Check track"))

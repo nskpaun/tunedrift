@@ -208,13 +208,29 @@ enum AlbumPlan {
         }
     }
 
+    func loadPreview(_ file: URL?) {
+        player?.stop()
+        player = nil
+        guard let file else { return }
+        do { player = try AVAudioPlayer(contentsOf: file) }
+        catch { status = error.localizedDescription }
+    }
+
+    func seek(to seconds: TimeInterval) {
+        guard let player, seconds.isFinite else { return }
+        player.currentTime = min(max(0, seconds), player.duration)
+    }
+
     func preview(_ file: URL) {
-        if player?.isPlaying == true { player?.pause(); objectWillChange.send(); return }
-        do {
-            if player?.url != file { player = try AVAudioPlayer(contentsOf: file) }
-            player?.play()
-            objectWillChange.send()
-        } catch { status = error.localizedDescription }
+        if player?.url != file { loadPreview(file) }
+        guard let player else { return }
+        if player.isPlaying {
+            player.pause()
+        } else {
+            if player.currentTime >= player.duration { player.currentTime = 0 }
+            if !player.play() { status = "Couldn’t start playback." }
+        }
+        objectWillChange.send()
     }
 
     func upload(_ files: [URL]) {
@@ -229,6 +245,31 @@ enum AlbumPlan {
             }
         } else { desktop.open(url); reveal() }
         status = "Drag the selected audio into Audius and publish as @swimclub."
+    }
+}
+
+struct PreviewScrubber: View {
+    let player: AVAudioPlayer
+    let seek: (TimeInterval) -> Void
+
+    private func time(_ seconds: TimeInterval) -> String {
+        let whole = max(0, Int(seconds))
+        return String(format: "%d:%02d", whole / 60, whole % 60)
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+            let duration = player.duration
+            let position = min(player.currentTime, duration)
+            HStack(spacing: 8) {
+                Text(time(position))
+                Slider(value: Binding(get: { player.currentTime }, set: seek),
+                       in: 0...duration) { Text("Playback position") }
+                    .labelsHidden()
+                    .accessibilityValue("\(time(position)) of \(time(duration))")
+                Text(time(duration.rounded())).foregroundStyle(.secondary)
+            }.font(.caption.monospacedDigit())
+        }
     }
 }
 
@@ -370,11 +411,13 @@ struct Desk: View {
                         }
                             .lineLimit(2).padding(.vertical, 6).tag(file).onDrag { NSItemProvider(object: file as NSURL) }
                     }.scrollContentBackground(.hidden)
-                    .onChange(of: model.selection) { _,_ in model.player?.stop(); model.player = nil }
                 }
                 if let file = model.chosen.first {
                     Divider()
                     Text(model.selection.count > 1 ? "Preview · " + file.lastPathComponent : file.lastPathComponent).font(.headline).lineLimit(2)
+                    if let player = model.player, player.duration > 0 {
+                        PreviewScrubber(player: player, seek: model.seek)
+                    }
                     HStack {
                         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                             Button(model.player?.isPlaying == true ? "Pause" : "Play") { model.preview(file) }
@@ -402,6 +445,7 @@ struct Desk: View {
             }.padding(22).frame(width: 312).frame(maxHeight: .infinity).background(.white.opacity(0.045))
         }.frame(minHeight: 755).background(Color(red: 0.045, green: 0.095, blue: 0.12))
         .tint(aqua).preferredColorScheme(.dark)
+        .onChange(of: model.chosen.first, initial: true) { _, file in model.loadPreview(file) }
     }
 }
 
