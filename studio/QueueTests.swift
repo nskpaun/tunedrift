@@ -62,7 +62,7 @@ import AVFoundation
         studio.plan = "First | Warm | 25"
         studio.generate()
         precondition(!studio.running && studio.status.contains("Check track"))
-        studio.plan = "Intro | Warm | 95 | 1:48\nFinale | Fast | 155 | 3:10"
+        studio.plan = "Intro | Warm | 95 | 1:48\nFinale | Fast | 155 | 3:10 | | es"
         studio.song.seed = 72
         studio.song.lyrics = "First verse\n---\nSecond verse"
         for album in ["Deep End", "Deep End (2)"] {
@@ -71,6 +71,7 @@ import AVFoundation
             precondition(!studio.running && studio.shelf == album && studio.tracks.count == 2)
             let data = try Data(contentsOf: studio.base.appendingPathComponent("album.json"))
             let jobs = try JSONDecoder().decode([Song].self, from: data)
+            precondition(jobs[0].language == nil && jobs[1].language == "es")
             precondition(jobs[1].seed == jobs[0].seed+1 && jobs[1].bpm == 155 && jobs[0].bpm == 95)
             precondition(jobs[0].duration == 108 && jobs[1].duration == 190)
             precondition(jobs[1].lyrics == "Second verse" && jobs[0].prompt.hasSuffix(" Warm"))

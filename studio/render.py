@@ -1,4 +1,5 @@
 """One local ACE-Step job per process, following RoseOS-1 PR 906."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,11 @@ import tempfile
 
 MODEL = "acestep-v15-xl-turbo"
 LM = "acestep-5Hz-lm-1.7B"
+
+
+def track_name(job):
+    title = "".join(c for c in job["title"] if c.isalnum() or c in " -_").strip()[:60] or "Track"
+    return f"{title} - {int(job['seed'])}"
 
 
 def render(job, destination):
@@ -37,11 +43,13 @@ def render(job, destination):
     seed = job["seed"]
     lyrics = job.get("lyrics", "").strip()
     params = GenerationParams(task_type="text2music", thinking=True, caption=job["prompt"],
+                              use_cot_caption=False, use_cot_language=False,
                               lyrics=lyrics or "[Instrumental]", instrumental=not lyrics,
                               bpm=job["bpm"], keyscale=job["key"], timesignature="4",
-                              vocal_language="en" if lyrics else "unknown",
+                              vocal_language=job.get("language", "en") if lyrics else "unknown",
                               duration=job["duration"], inference_steps=8, guidance_scale=1.0, seed=seed)
-    config = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed], audio_format="mp3")
+    config = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed],
+                              audio_format="mp3", mp3_bitrate="320k")
     destination.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     with tempfile.TemporaryDirectory(dir=destination) as work:
@@ -52,15 +60,16 @@ def render(job, destination):
         src = Path(result.audios[0]["path"])
         if src.suffix.lower() != ".mp3" or not src.stat().st_size:
             raise RuntimeError("MP3 export failed. Check ffmpeg.")
-        name = "".join(c for c in job["title"] if c.isalnum() or c in " -_").strip()[:60] or "Track"
-        name += f" - {seed}"
+        name = track_name(job)
         index = 1
         target = destination / (name + ".mp3")
         while target.exists() or target.with_suffix(".json").exists():
             index += 1
             target = destination / f"{name} ({index}).mp3"
         metadata = dict(job, model=MODEL, lm=LM, backend=backend, acestep_commit=commit,
-                        steps=8, guidance=1.0, thinking=True, time_signature="4", file=target.name)
+                        steps=8, mp3_bitrate="320k", use_cot_caption=False, use_cot_language=False,
+                        guidance=1.0, thinking=True, time_signature="4", file=target.name,
+                        sha256=hashlib.sha256(src.read_bytes()).hexdigest())
         target.with_suffix(".json").write_text(json.dumps(metadata, indent=2))
         os.replace(src, target)
         print(target, flush=True)

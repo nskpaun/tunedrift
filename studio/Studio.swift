@@ -5,6 +5,7 @@ struct Song: Codable {
     var title = "Deep End"
     var prompt = "Technical clean electric guitar, two-hand tapping, bright harmonics and syncopated hybrid picking over punchy trap drums. Warm melodic bass, intricate verses, expansive final chorus, clean studio mix."
     var lyrics = ""
+    var language: String?
     var key = "E minor"
     var bpm = 120
     var duration = 120
@@ -48,7 +49,7 @@ enum AlbumPlan {
             }
             let bpm = field(2).isEmpty ? vary(base.bpm, pace, 40...220) : Int(field(2))
             let length = field(3).isEmpty ? vary(base.duration, span, 30...300) : seconds(field(3))
-            guard fields.count <= 5, !field(0).isEmpty, let bpm, (40...220).contains(bpm),
+            guard fields.count <= 6, !field(0).isEmpty, let bpm, (40...220).contains(bpm),
                   let length, (30...300).contains(length) else {
                 throw Invalid("Check track \(i+1). Enter 40–220 BPM and 0:30–5:00.")
             }
@@ -62,6 +63,12 @@ enum AlbumPlan {
                     throw Invalid("Check the key on track \(i+1). Try E minor.")
                 }
                 song.key = field(4)
+            }
+            if !field(5).isEmpty {
+                guard ["en", "es"].contains(field(5)) else {
+                    throw Invalid("Check track \(i+1). Use en or es for vocals.")
+                }
+                song.language = field(5)
             }
             song.seed = (base.seed + i) % 2147483648
             song.lyrics = base.lyrics.isEmpty ? "" : verses[i]
@@ -296,7 +303,8 @@ struct PreviewScrubber: View {
 
 struct Desk: View {
     @StateObject private var model = Studio()
-    @State private var vocals = false
+    @State private var arrangement = ""
+    private var vocals: Bool { !arrangement.isEmpty }
     @State private var upload = false
     let aqua = Color(red: 0.31, green: 0.91, blue: 0.85)
 
@@ -323,7 +331,7 @@ struct Desk: View {
                 TextEditor(text: $model.song.prompt).font(.body).frame(height: 84).padding(6)
                     .scrollContentBackground(.hidden).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
                 if model.albumMode {
-                    HStack { label("Tracklist · \(model.lines.count)"); Spacer(); Text("Title | Direction | BPM | m:ss | Key").font(.caption).foregroundStyle(.secondary) }
+                    HStack { label("Tracklist · \(model.lines.count)"); Spacer(); Text("Title | Notes | BPM | m:ss | Key | en/es").font(.caption).foregroundStyle(.secondary) }
                     TextEditor(text: $model.plan).font(.system(size: 12, design: .monospaced)).frame(height: 106)
                         .scrollContentBackground(.hidden).padding(7).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
                     HStack {
@@ -342,9 +350,10 @@ struct Desk: View {
                         }
                     }.help("Blank BPM and length fields follow the album arc. Enter explicit values to override them.")
                 }
-                Picker("Arrangement", selection: $vocals) {
-                    Text("Instrumental").tag(false)
-                    Text("English vocals").tag(true)
+                Picker("Arrangement", selection: $arrangement) {
+                    Text("Instrumental").tag("")
+                    Text("English vocals").tag("en")
+                    Text("Spanish vocals").tag("es")
                 }.labelsHidden().pickerStyle(.segmented)
                 if vocals {
                     label(model.albumMode ? "Lyrics · separate songs with --- on its own line" : "Your lyrics")
@@ -391,6 +400,7 @@ struct Desk: View {
                 } else {
                     Button {
                         if !vocals { model.song.lyrics = "" }
+                        model.song.language = vocals ? arrangement : nil
                         model.generate()
                     } label: {
                         Label(model.albumMode ? "Generate album · \(model.lines.count) tracks" : "Generate song", systemImage: "waveform").font(.headline).frame(maxWidth: .infinity).padding(7)
@@ -468,7 +478,7 @@ struct Desk: View {
                             do {
                                 model.song = try JSONDecoder().decode(Song.self, from: Data(contentsOf: file.deletingPathExtension().appendingPathExtension("json")))
                                 model.albumMode = false
-                                vocals = !model.song.lyrics.isEmpty
+                                arrangement = model.song.lyrics.isEmpty ? "" : (model.song.language ?? "en")
                             } catch { model.status = "No settings for this recording." }
                         }.disabled(model.running)
                     }

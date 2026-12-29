@@ -13,7 +13,7 @@ Run `./studio/build.sh` with Xcode installed on macOS 14 or newer. Open `studio/
 
 The instrumental preset follows [RoseOS PR 906](https://github.com/Immortal-Protocols/RoseOS-1/pull/906). Each render starts a fresh process with MLX, thinking enabled, eight diffusion steps, guidance 1.0, fixed seed, 4/4 time and no CPU offload. Close other memory-intensive models before rendering. Try 30 seconds before attempting a long arrangement.
 
-Enter a title and describe the sound, then choose tempo, key, duration and seed. For vocals, select English vocals and add your own lyrics. Click **Generate song**. Each successful render saves an MP3 and a JSON settings file under `~/Music/Tune Drift`. Select a recording to listen or reuse its settings. The model revision and parameters are recorded for reference. Results can vary between machines.
+Enter a title and describe the sound, then choose tempo, key, duration and seed. For vocals, select English or Spanish vocals and add your own lyrics. Click **Generate song**. Each successful render saves an MP3 and a JSON settings file under `~/Music/Tune Drift`. Select a recording to listen or reuse its settings. The model revision and parameters are recorded for reference. Results can vary between machines.
 
 ## Publish
 
@@ -33,7 +33,7 @@ Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` i
 
 Album mode starts with an editable six-track example. Enter the album title, shared sound, key, base tempo and base length. **Vary tempo and length** is on by default. Studio plans faster and slower songs of different lengths. **Track times** previews the plan before rendering. The same seed and settings reproduce the same timing.
 
-Use one line per song. Only the title is required. The full format is `Title | Arrangement notes | BPM | m:ss | Key`.
+Use one line per song. Only the title is required. The full format is `Title | Arrangement notes | BPM | m:ss | Key | Language`.
 
 ```text
 Rattle | Short punk opener | 170 | 1:43 | E minor
@@ -43,7 +43,7 @@ Curtain Call | Full band ending | | 245
 ```
 
 Specified fields override the variation. Lengths accept seconds or minutes and seconds, from 30 to 300 seconds. Tempos range from 40 to 220 BPM. Disable variation for tracks to inherit the base values. Timing and tempo are model targets. Use `cover.jpg` in the album folder for a shared cover.
- For English vocals, separate each song's lyrics with a line containing just `---`.
+For vocals, separate each song's lyrics with a line containing just `---`.
 
 **Generate album** saves the track plan to `album.json` and renders up to 30 songs sequentially, with distinct seeds. Reusing a title creates a new folder. Stopping or encountering an error leaves completed tracks intact. Use **Single** to make one song. The Recordings menu switches between albums and Singles. Command-click individual songs or use **Select all** before opening Audius. Finder selects just the MP3s, leaving the adjacent artwork available to add manually.
 
@@ -59,3 +59,22 @@ build/queue-tests
 ```
 
 Tune Drift uses one available Violet custom icon slot for its record and wave on first launch. It leaves existing custom icons alone and respects later changes made in Pixels.
+
+## Keeping original takes
+
+The optional sixth tracklist field accepts `en` or `es` to override the project vocal language. Old vocal jobs default to English. Studio requests 320 kbps MP3 directly from ACE-Step with caption rewriting and language inference disabled. Each new sidecar records a SHA-256 digest of the generated audio. Scrub the preview timeline or use **Good** and **Bad** to rate just the previewed file. Click the same button to clear it. Ratings stay in local preferences and follow the file path.
+
+Run these commands from the repository root with ffmpeg and ffprobe on PATH. Replace the example paths with your own.
+
+```sh
+album="$HOME/Music/Tune Drift/Example"
+python3 studio/album.py "$album"
+python3 studio/album.py "$album" --resume
+python3 studio/album.py "$album" --pack "$album/Export.zip"
+"$HOME/ACE-Step-1.5/.venv/bin/python" studio/inspect_takes.py "$album"/*.mp3
+(cd studio && python3 -m unittest test_album)
+```
+
+The default check reads the Studio album plan and verifies each recording against its sidecar, duration and decoder. For older recordings without stored hashes, verification starts with the current file. Use `--resume` after stopping the Studio queue to generate only missing entries. Use `--take "/path/to/alternate.mp3"` once per alternate to override the matching title for the current check or export. ZIP export requires a new filename. It checks the audio bytes and keeps the tracklist, vocal cues and optional cover separate.
+
+The read-only inspector uses NumPy and ffmpeg. It estimates tempo, compares non-overlapping passages, and reports overall and high-frequency levels near the end. Use those estimates to guide listening. They cannot determine whether a performance is compelling or comfortable.
