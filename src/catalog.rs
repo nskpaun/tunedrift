@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const AGENT: &str = "TuneDrift/0.3 (VioletOS)";
+pub const AGENT: &str = "TuneDrift/0.5 (VioletOS)";
 const API: &str = "https://api.audius.co/v1";
 pub const HANDLE: &str = "swimclub";
 const LIMIT: usize = 20;

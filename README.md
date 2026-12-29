@@ -30,13 +30,15 @@ Choose **Upload on Audius**. Studio opens the Audius upload page in Chrome (or t
 
 ## Listen on VioletOS
 
-Open **Discover** and tap **Refresh** after Audius finishes processing and indexing. The catalog uses Audius's public profile endpoint and excludes private, gated and non-streamable results. Tap a song for playback or a heart to save a favorite. Swipe vertically through Library, Favorites or Discover. Each tab remembers its position. Discover loads older releases as you scroll, and Refresh returns to the latest. The player stays in place while you browse. Next and autoplay follow the loaded queue. Audius favorites require a connection. This player supports MP3 streams under 64 MiB.
+Tune Drift opens on the Poolside **Discover** screen. Allow network access to see Swim Club’s public releases on Audius. Tap the refresh arrow for new releases or the list icon to switch between release order and A–Z. Scroll for older tracks. Each tab remembers its position. Search filters the current list by title, artist or known album. Poolside includes artwork for the first 19 releases and uses the artist portrait for new singles.
 
-**Library** retains previous downloads and accepts direct HTTPS MP3 or WAV links you have permission to save. Audius page links are for sharing, not direct downloads. Existing Freesound favorites remain available.
+Tap a track to play it or a heart to save a favorite. The mini player stays pinned above the tabs. Tap it for the cover and live waveform. Swipe left on the player to skip. Playback continues through the loaded list and loops. Audius favorites require a connection. The catalog excludes private, gated and non-streamable tracks.
+
+In **Library**, tap **+** for direct HTTPS MP3 or WAV links you have permission to save. Audius page links are for sharing. Existing downloads and Freesound favorites remain available.
 
 ## Build the phone app
 
-Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` in a Violet Agent Rust workspace. Run `./build tunedrift` there, or use Violet Agent's Rust app builder. Install through Violet Agent with the net and audio-out permissions intact. Run `cargo test -p tunedrift` from the workspace with a host Rust compiler. The phone package does not include the Mac app, models, profile artwork or recordings.
+Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` in a Violet Agent Rust workspace. Run `./build tunedrift` there, or use Violet Agent's Rust app builder. Install through Violet Agent with the net and audio-out permissions intact. Run `cargo test -p tunedrift` from the workspace with a host Rust compiler. The phone package includes artist artwork and cover thumbnails. The Mac app, models and recordings stay separate.
 
 ## Albums in Studio
 

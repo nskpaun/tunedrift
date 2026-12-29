@@ -2,12 +2,21 @@
   "Cargo.toml",
   "app.txt",
   "manifest.txt",
+  "src/amen.jpg",
   "src/catalog.rs",
+  "src/icon.rs",
+  "src/kintsugi.jpg",
   "src/library.rs",
   "src/main.rs",
+  "src/orchard.jpg",
+  "src/piano.jpg",
   "src/playback.rs",
-  "src/stage.rs",
+  "src/pocket.jpg",
+  "src/pool.rs",
+  "src/private.jpg",
   "src/profile.jpg",
+  "src/reprise.jpg",
+  "src/stage.rs",
   "src/swim.jpg",
-  "src/icon.rs"
+  "src/velvet.jpg"
 ]

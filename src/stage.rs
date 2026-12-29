@@ -1,5 +1,5 @@
 //! Cover art and a rolling window of actual stereo output peaks.
-use super::{Canvas, Playback, Source};
+use super::{Canvas, Source};
 use std::sync::OnceLock;
 
 pub struct Photo {
@@ -23,20 +23,60 @@ impl Photo {
         Some(Self { width: info.width as usize, height: info.height as usize, pixels })
     }
 
-    fn draw(&self, c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, round: usize) {
-        let (x,y,w,h,r) = (2*x,2*y,2*w,2*h,2*round);
-        if x+w > c.w || y+h > c.h { return; }
-        for j in 0..h {
-            let dy = r.saturating_sub(j.min(h-1-j));
-            let row = j*self.height/h*self.width;
-            let dest = (y+j)*c.w+x;
-            for i in 0..w {
-                let dx = r.saturating_sub(i.min(w-1-i));
-                if dx*dx+dy*dy <= r*r {
-                    c.px[dest+i] = self.pixels[row + i*self.width/w];
+    /// All images respect the list viewport, even while rows bounce past the top.
+    pub fn draw(&self, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        let bounds = super::st::rect(x, y, w, h);
+        let area = bounds.intersect(c.clip());
+        let w = bounds.x1 - bounds.x0;
+        let h = bounds.y1 - bounds.y0;
+        let r = (radius * super::fp::SCALE).round() as i32;
+        for py in area.y0..area.y1 {
+            let j = py - bounds.y0;
+            let dy = (r - j.min(h-1-j)).max(0);
+            let row = j as usize * self.height / h as usize * self.width;
+            for px in area.x0..area.x1 {
+                let i = px - bounds.x0;
+                let dx = (r - i.min(w-1-i)).max(0);
+                if dx*dx + dy*dy <= r*r {
+                    c.px[py as usize*c.w + px as usize] = self.pixels[row + i as usize*self.width/w as usize];
                 }
             }
         }
+    }
+}
+
+macro_rules! photo {
+    ($file:literal) => {{
+        static PHOTO: OnceLock<Option<Photo>> = OnceLock::new();
+        PHOTO.get_or_init(|| Photo::decode(include_bytes!($file))).as_ref()
+    }};
+}
+
+pub fn profile() -> Option<&'static Photo> { photo!("profile.jpg") }
+pub fn banner() -> Option<&'static Photo> { photo!("swim.jpg") }
+
+// Audius singles have no album field. Key the published artwork by stable ID,
+// never by a title that can be shared by more than one recording.
+pub fn release(track: &super::Track) -> (&str, Option<&'static Photo>) {
+    let id = match &track.source {
+        Source::Audius { id } => id.as_str(),
+        Source::Local(_) if track.creator.ends_with("· Glass Orchard") => match track.title.as_str() {
+            "03 Velvet Static" => "VPx7lRB",
+            "08 Kintsugi" => "jZr2ygG",
+            _ => "ZERJXO4",
+        },
+        _ => return (&track.creator, None),
+    };
+    match id {
+        "jY4BvWa" | "YR9wgaJ" | "WNw07Gj" => ("After the Amen", photo!("amen.jpg")),
+        "EWW0lyo" | "EWAAQlR" | "P9r4aB5" | "oam7Gwv" => ("Pocket Change", photo!("pocket.jpg")),
+        "6RO9XVM" => ("In Front of Everyone · Piano", photo!("piano.jpg")),
+        "rGmvN4N" | "7MER4av" | "aaolalg" | "5244YGY" => ("In Front of Everyone", photo!("reprise.jpg")),
+        "b92ZdZM" | "WVG1Ybv" | "x6MkWB2" | "wz4AOZ2" => ("Private Function", photo!("private.jpg")),
+        "jZr2ygG" => ("Glass Orchard", photo!("kintsugi.jpg")),
+        "VPx7lRB" => ("Glass Orchard", photo!("velvet.jpg")),
+        "ZERJXO4" => ("Glass Orchard", photo!("orchard.jpg")),
+        _ => ("Swim Club", profile()),
     }
 }
 
@@ -45,39 +85,6 @@ pub fn local(source: &Source) -> Option<Photo> {
     let file = path.with_extension("jpg");
     if std::fs::metadata(&file).ok()?.len() > 2 << 20 { return None; }
     Photo::decode(&std::fs::read(file).ok()?)
-}
-
-pub fn banner(c: &mut Canvas, y: usize) {
-    static ART: OnceLock<Option<Photo>> = OnceLock::new();
-    if let Some(pic) = ART.get_or_init(|| Photo::decode(include_bytes!("swim.jpg"))) {
-        pic.draw(c,12,y,336,112,14);
-    }
-}
-
-pub fn show(c: &mut Canvas, art: Option<&Photo>, player: Option<&Playback>, club: bool) {
-    static DOG: OnceLock<Option<Photo>> = OnceLock::new();
-    let dog = DOG.get_or_init(|| Photo::decode(include_bytes!("profile.jpg")));
-    c.round_rect(super::st::rect(12.,154.,336.,348.), 34., 0xff092331);
-    if club { banner(c,154); }
-    if let Some(pic) = art {
-        pic.draw(c,83,242,194,194,14);
-    } else if club {
-        if let Some(pic) = dog { pic.draw(c,98,254,164,164,82); }
-    } else {
-        for i in 0..16 {
-            c.ring(360.,527.,40.+i as f32*8.,3.,0xff16747b);
-        }
-        c.circle(360.,527.,40.,0xffff8751);
-    }
-    if let Some(play) = player {
-        let peaks = play.peaks();
-        for (i, v) in peaks.iter().enumerate() {
-            let h = 2. + 26.*(*v as f32/32768.).sqrt();
-            let x = 27.+i as f32*8.;
-            c.round_rect(super::st::rect(x,467.-h,5.,2.*h),5.,
-                         if *v > 23000 { 0xffff935c } else { 0xff61eee1 });
-        }
-    }
 }
 
 #[test]

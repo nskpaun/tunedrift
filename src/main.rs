@@ -6,6 +6,7 @@
 //! Downloads live in Tune Drift's private storage and are listed from disk at launch.
 
 mod stage;
+mod pool;
 mod icon;
 mod catalog;
 mod library;
@@ -22,10 +23,10 @@ use violet::keyboard::{self, Key, Keyboard};
 use violet::{Canvas, Fonts, Screen};
 
 const TITLE: &str = "Tune Drift";
-const ROW_TOP: f32 = 274.0;
-const ROW_HEIGHT: f32 = 64.0;
-const PLAYER_TOP: f32 = 596.0;
-const LIST_BOTTOM: f32 = 746.0;
+const ROW_TOP: f32 = 86.;
+const ROW_HEIGHT: f32 = 59.;
+const PLAYER_TOP: f32 = 635.;
+const LIST_BOTTOM: f32 = 695.;
 const TABS: [&str; 3] = ["Library", "Favorites", "Discover"];
 const MAX_LINK: usize = 4096;
 
@@ -38,42 +39,41 @@ enum Detail { #[default] None, Recording, Link }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Panel(Panel), Favorite(usize), LikeCurrent, Discover, Row(usize), Details, Back, Toggle,
-    Next, Link, SubmitLink, SaveRecording, RemoveRecording,
+    Next, Search, ClearSearch, Sort, Link, SubmitLink, SaveRecording, RemoveRecording,
 }
 
 struct Shelf {
     tracks: Vec<Track>,
     next_page: u32,
+    latest: Vec<Source>,
+    alphabetical: bool,
     scroll: fp::scroll::Scroller,
 }
 
 impl Default for Shelf {
     fn default() -> Self {
-        Self { tracks: Vec::new(), next_page: 1, scroll: fp::scroll::Scroller::new(1., 0.) }
+        Self { tracks: Vec::new(), latest: Vec::new(), alphabetical: false, next_page: 1, scroll: fp::scroll::Scroller::new(1., 0.) }
     }
 }
 
 impl Shelf {
-    fn stride() -> f32 { ROW_HEIGHT + st::gap() }
-
-    fn limit(&self, height: f32) -> f32 {
-        (self.tracks.len() as f32 * Self::stride() - st::gap() - height).max(0.)
-    }
-
-    fn visible(&self, height: f32) -> std::ops::Range<usize> {
-        let y = self.scroll.shown();
-        let start = (y / Self::stride()).floor() as usize;
-        let end = ((y + height) / Self::stride()).ceil() as usize;
-        start.min(self.tracks.len())..end.min(self.tracks.len())
+    fn sort(&mut self) {
+        if self.alphabetical {
+            self.tracks.sort_by_cached_key(|t| t.title.to_lowercase());
+        } else {
+            self.tracks.sort_by_cached_key(|t| self.latest.iter().position(|id| id == &t.source));
+        }
     }
 
     fn append(&mut self, batch: Batch) {
         for track in batch.tracks {
             if !self.tracks.iter().any(|old| old.source == track.source) {
+                self.latest.push(track.source.clone());
                 self.tracks.push(track);
             }
         }
         self.next_page = batch.next_page;
+        if self.alphabetical { self.sort(); }
     }
 }
 
@@ -88,6 +88,8 @@ struct App {
     failures: usize,
     detail: Detail,
     link: String,
+    query: String,
+    editing: bool,
     keys: Keyboard,
     download: Option<Receiver<Result<(), library::DownloadError>>>,
     download_note: Option<&'static str>,
@@ -129,17 +131,46 @@ impl App {
     }
 
     fn list_height(&self) -> f32 {
-        (if self.current.is_some() { PLAYER_TOP } else { LIST_BOTTOM }) - ROW_TOP
+        let bottom = if self.editing { keyboard::TOP as f32 / fp::SCALE }
+            else if self.current.is_some() { PLAYER_TOP } else { LIST_BOTTOM };
+        bottom - ROW_TOP
+    }
+
+    fn header(&self) -> f32 {
+        if self.editing || !self.query.is_empty() { 48. }
+        else if self.panel == Panel::Discover { 259. }
+        else { 108. }
+    }
+
+    fn results(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        self.shelf().tracks.iter().enumerate().filter_map(|(i,t)| {
+            (q.is_empty() || t.title.to_lowercase().contains(&q)
+                || t.creator.to_lowercase().contains(&q)
+                || stage::release(t).0.to_lowercase().contains(&q)).then_some(i)
+        }).collect()
+    }
+
+    fn limit(&self) -> f32 {
+        let count = if self.query.is_empty() { self.shelf().tracks.len() } else { self.results().len() };
+        (self.header() + count as f32 * ROW_HEIGHT - self.list_height()).max(0.)
+    }
+
+    fn visible(&self, count: usize) -> std::ops::Range<usize> {
+        let offset = self.shelf().scroll.shown() - self.header();
+        let start = (offset / ROW_HEIGHT).floor() as usize;
+        let end = ((offset + self.list_height()) / ROW_HEIGHT).ceil() as usize;
+        start.min(count)..end.min(count)
     }
 
     fn list_frame(&mut self, now: Instant) -> bool {
         if self.detail != Detail::None { return false; }
         let height = self.list_height();
-        let limit = self.shelf().limit(height);
+        let limit = self.limit();
         let scroll = &mut self.shelf_mut().scroll;
         scroll.resize(height, limit);
         let changed = scroll.step(now);
-        let near_end = scroll.offset() >= limit - 2. * Shelf::stride();
+        let near_end = scroll.offset() >= limit - 2. * ROW_HEIGHT;
         if self.panel == Panel::Discover && near_end && self.releases.next_page > 1
             && self.loading.is_none() && self.note.is_none()
         {
@@ -208,6 +239,11 @@ impl App {
     }
 
     fn key_input(&mut self, key: Key) {
+        if self.editing {
+            if key == Key::Go { self.editing = false; }
+            else if self.keys.press(key, &mut self.query, 60) { self.shelf_mut().scroll.set(0.); }
+            return;
+        }
         if self.detail != Detail::Link || self.download.is_some() { return; }
         if key == Key::Go {
             self.action(Action::SubmitLink);
@@ -316,7 +352,8 @@ impl App {
     fn follow_visible_track(&mut self) {
         if let Some(current) = self.track() {
             let shelf = self.shelf();
-            if shelf.tracks[shelf.visible(self.list_height())].iter().any(|t| t.source == current.source) {
+            let indices = self.results();
+            if indices[self.visible(indices.len())].iter().any(|&i| shelf.tracks[i].source == current.source) {
                 self.select_list();
             }
         }
@@ -379,7 +416,24 @@ impl App {
             Action::LikeCurrent => {
                 if let Some(t) = self.track().cloned() { self.favorite(t); }
             }
+            Action::Search => {
+                self.editing = true;
+                self.shelf_mut().scroll.set(0.);
+                self.keys = Keyboard::default();
+                self.keys.stand();
+            }
+            Action::ClearSearch => {
+                self.query.clear();
+                self.editing = false;
+                self.shelf_mut().scroll.set(0.);
+            }
+            Action::Sort => {
+                self.releases.alphabetical = !self.releases.alphabetical;
+                self.releases.sort();
+            }
             Action::Panel(panel) => {
+                self.editing = false;
+                self.query.clear();
                 self.panel = panel;
                 if panel == Panel::Discover && self.releases.tracks.is_empty() { self.discover(1); }
                 if panel == Panel::Library { self.refresh_library(); }
@@ -414,7 +468,7 @@ impl App {
                 } else {
                     self.play(index);
                 }
-                self.detail = Detail::Recording;
+                self.editing = false;
             }
             Action::Details if self.track().is_some() => self.detail = Detail::Recording,
             Action::Back => {
@@ -458,220 +512,11 @@ impl App {
     }
 
     fn hit(&self, pos_x: i32, pos_y: i32) -> Option<Action> {
-        let x = pos_x as f32 / fp::SCALE;
-        let y = pos_y as f32 / fp::SCALE;
-        if self.detail != Detail::None && (8.0..72.0).contains(&x) && (30.0..90.0).contains(&y) {
-            return Some(Action::Back);
-        }
-        if self.detail == Detail::Link {
-            return (self.download.is_none() && (12.0..348.0).contains(&x) && (324.0..387.0).contains(&y))
-                .then_some(Action::SubmitLink);
-        }
-        if self.track().is_some() {
-            if (680.0..743.0).contains(&y) && (12.0..348.0).contains(&x) {
-                return if x < 230.0 { Some(Action::Toggle) }
-                    else if x >= 234.0 && self.upcoming().is_some() { Some(Action::Next) }
-                    else { None };
-            }
-            if self.detail == Detail::None && (602.0..668.0).contains(&y) && (8.0..352.0).contains(&x) {
-                return Some(Action::Details);
-            }
-        }
-        if self.detail == Detail::Recording {
-            if (12.0..348.0).contains(&x) && (90.0..146.0).contains(&y) { return Some(Action::LikeCurrent); }
-            if (12.0..348.0).contains(&x) && (512.0..570.0).contains(&y) {
-                return match &self.track()?.source {
-                    Source::Freesound { .. } if self.download.is_none() => Some(Action::SaveRecording),
-                    Source::Local(_) => Some(Action::RemoveRecording),
-                    _ => None,
-                };
-            }
-            return None;
-        }
-        if (102.0..158.0).contains(&y) && (12.0..348.0).contains(&x) {
-            let panel = [Panel::Library, Panel::Favorites, Panel::Discover][st::place_at(x, TABS.len()).min(2)];
-            return Some(Action::Panel(panel));
-        }
-        if (174.0..237.0).contains(&y) && (12.0..348.0).contains(&x) {
-            return match self.panel {
-                Panel::Library => Some(Action::Link),
-                Panel::Discover if self.loading.is_none() => Some(Action::Discover),
-                _ => None,
-            };
-        }
-        let shelf = self.shelf();
-        if self.panel == Panel::Discover && self.loading.is_some() && self.loading_page == 1 { return None; }
-        if self.panel == Panel::Discover && shelf.tracks.is_empty()
-            && (414.0..477.0).contains(&y) && (16.0..344.0).contains(&x)
-        {
-            return Some(Action::Discover);
-        }
-        if (8.0..352.0).contains(&x) && (ROW_TOP..ROW_TOP + self.list_height()).contains(&y) {
-            let at = y - ROW_TOP + shelf.scroll.shown();
-            let index = (at / Shelf::stride()) as usize;
-            if at >= 0. && index < shelf.tracks.len() && at % Shelf::stride() < ROW_HEIGHT {
-                return Some(if x >= 298.0 { Action::Favorite(index) } else { Action::Row(index) });
-            }
-        }
-        None
+        pool::hit(self, pos_x as f32 / fp::SCALE, pos_y as f32 / fp::SCALE)
     }
-}
-
-fn key(canvas: &mut Canvas, fonts: &Typography, rect: [f32; 4], label: &str, dark: bool, held: bool) {
-    let [x, y, width, height] = rect;
-    st::key(canvas, fonts, x, y, width, height, label, dark, if held { 1.0 } else { 0.0 }, 0.0, |_, _, _, _, _| {});
 }
 
 fn time(seconds: u64) -> String { format!("{}:{:02}", seconds / 60, seconds % 60) }
-
-fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, held: Option<Action>) {
-    st::page(canvas);
-    let title = match app.detail {
-        Detail::None => TITLE,
-        Detail::Recording => "Now playing",
-        Detail::Link => "Download link",
-    };
-    st::name(canvas, fonts, title, st::NAME_TOP);
-    let pressed = |action| held == Some(action);
-    if app.detail != Detail::None {
-        let bg = if pressed(Action::Back) { st::PRESSED } else { st::TILE };
-        canvas.round_rect(st::rect(12.0, 38.0, 44.0, 44.0), st::KEY_RADIUS * fp::SCALE, bg);
-        fp::icon(canvas, "chevron-left", 26.0, 52.0, 16.0, st::INK);
-    }
-    if app.detail == Detail::Link {
-        st::row(canvas, fonts, 126.0, 86.0, "Direct MP3 or WAV link", &link_preview(fonts, &app.link), st::TILE_INK, 0.0, 0.0);
-        st::words(canvas, fonts, "Download only audio you have", 26.0, 238.0, 306.0, st::TILE_INK);
-        st::words(canvas, fonts, "permission to save.", 26.0, 261.0, 306.0, st::TILE_INK);
-        if app.download.is_none() {
-            key(canvas, fonts, [12.0, 324.0, 336.0, 63.0], "Download audio", true, pressed(Action::SubmitLink));
-            app.keys.draw(canvas, key_fonts);
-        }
-        download_status(canvas, fonts, app, 404.0);
-        fp::home_indicator(canvas);
-        return;
-    }
-    if app.detail == Detail::Recording {
-        if let Some(track) = app.track() {
-            let liked = app.is_favorite(track);
-            key(canvas, fonts, [12., 90., 336., 56.], if liked { "Remove from favorites" } else { "Add to favorites" }, liked, pressed(Action::LikeCurrent));
-            let club = matches!(track.source, Source::Audius { .. }) || track.creator == "Swim Club · Glass Orchard";
-            stage::show(canvas, app.cover.as_ref(), app.player.as_ref(), club);
-            if let Source::Freesound { id, .. } = &track.source {
-                st::words(canvas, fonts, &format!("CC0 · freesound.org/s/{id}"), 20., 569., 320., st::INK);
-                if app.download.is_none() {
-                    key(canvas, fonts, [12.0, 512.0, 336.0, 54.0], "Save for offline", false, pressed(Action::SaveRecording));
-                }
-                download_status(canvas, fonts, app, 569.0);
-            } else if let Source::Audius { .. } = &track.source {
-                st::row(canvas, fonts, 508.0, 82.0, "Swim Club on Audius", "audius.co/swimclub", st::TILE_INK, 0.0, 0.0);
-            } else {
-                if club && !app.remove_failed {
-                    st::words(canvas, fonts, "Swim Club  /  Glass Orchard", 24., 569., 312., st::INK);
-                }
-                let word = if app.confirm_remove { "Confirm remove download" } else { "Remove download" };
-                key(canvas, fonts, [12.0, 512.0, 336.0, 54.0], word, false, pressed(Action::RemoveRecording));
-                if app.remove_failed {
-                    st::words(canvas, fonts, "Couldn’t remove this file.", 26.0, 569.0, 308.0, st::TILE_INK);
-                }
-            }
-        }
-    } else {
-        let shelf = app.shelf();
-        let tab = app.panel as usize;
-        st::places(canvas, fonts, 102.0, &TABS, tab as f32, tab);
-        if app.panel != Panel::Discover {
-            if app.panel == Panel::Favorites {
-                let count = shelf.tracks.len();
-                let text = match count { 0 => "Tap a heart to save a track".into(), 1 => "1 favorite".into(), _ => format!("{count} favorites") };
-                st::row(canvas, fonts, 174., 63., &text, "Plays in order, then repeats", st::TILE_INK, 0., 0.);
-            } else {
-                key(canvas, fonts, [12.0, 174.0, 336.0, 63.0], "Download from a link", app.track().is_none(), pressed(Action::Link));
-                download_status(canvas, fonts, app, 246.0);
-                if shelf.tracks.is_empty() {
-                    st::row(canvas, fonts, ROW_TOP, 86.0,
-                        if app.library_error { "Can’t open the library" } else { "No downloads yet" },
-                        if app.library_error { "Tap Library to try again" } else { "Save audio to listen offline" },
-                        st::TILE_INK, 0.0, 0.0);
-                }
-            }
-        } else {
-            key(canvas, fonts, [12., 174., 336., 63.], "Refresh · @swimclub", false, pressed(Action::Discover));
-            let caption = if app.loading.is_some() { "Loading releases…" }
-                else { app.note.unwrap_or("Swim Club on Audius") };
-            st::words(canvas, fonts, caption, st::EDGE + st::IN, 246.0, 306.0, st::TILE_INK);
-            if shelf.tracks.is_empty() {
-                stage::banner(canvas, 277);
-                if app.loading.is_none() {
-                    key(canvas, fonts, [16.0, 414.0, 328.0, 63.0], "Check for releases", app.track().is_none(), pressed(Action::Discover));
-                }
-            }
-        }
-        let clip = canvas.clip();
-        let height = app.list_height();
-        canvas.set_clip(clip.intersect(st::rect(0., ROW_TOP, 360., height)));
-        for index in shelf.visible(height) {
-            let track = &shelf.tracks[index];
-            let current = app.track().is_some_and(|active| active.source == track.source);
-            let y = ROW_TOP + Shelf::stride() * index as f32 - shelf.scroll.shown();
-            let trail = if current || track.duration > 0 { 105.0 } else { 52.0 };
-            st::row(canvas, fonts, y, ROW_HEIGHT, &track.title, &track.creator, st::TILE_INK, trail,
-                if pressed(Action::Row(index)) { 1.0 } else { 0.0 });
-            let liked = app.is_favorite(track);
-            if liked || pressed(Action::Favorite(index)) {
-                canvas.round_rect(st::rect(304., y + 13., 38., 38.), 19. * fp::SCALE, st::INK);
-            }
-            fp::icon(canvas, "heart", 313., y + 22., 20., if liked || pressed(Action::Favorite(index)) { 0xffffffff } else { st::INK });
-            if current {
-                st::words(canvas, fonts, "Now", 252.0, y + 22.0, 44.0, st::INK);
-            } else if track.duration > 0 {
-                st::words(canvas, fonts, &time(track.duration / 1000), 248.0, y + 22.0, 48.0, st::TILE_INK);
-            }
-        }
-        let limit = shelf.limit(height);
-        if limit > 0. {
-            let size = (height * height / (height + limit)).max(24.);
-            let top = ROW_TOP + (height - size) * (shelf.scroll.shown() / limit).clamp(0., 1.);
-            canvas.round_rect(st::rect(352., top, 3., size), 1.5 * fp::SCALE, st::TILE_INK);
-        }
-        canvas.set_clip(clip);
-    }
-    if let Some(error) = app.favorite_error {
-        st::words(canvas, fonts, error, 20., 749., 320., st::INK);
-    }
-    if let Some(track) = app.track() {
-        let state = app.player.as_ref().map(|player| player.state);
-        let (status, button) = match state {
-            Some(State::Loading) => ("Opening audio…".to_owned(), "Cancel"),
-            Some(State::Playing) => (time(app.elapsed_seconds), "Pause"),
-            Some(State::Paused) => (format!("Paused · {}", time(app.elapsed_seconds)), "Resume"),
-            Some(State::Ended) => (format!("Finished · {}", time(app.elapsed_seconds)), "Replay"),
-            Some(State::Failed) => ("Couldn’t play this recording".to_owned(), "Try again"),
-            None => ("Ready to play".to_owned(), "Play"),
-        };
-        st::row(canvas, fonts, 602.0, 66.0, &track.title, &status, st::TILE_INK,
-            if app.detail == Detail::Recording { 0.0 } else { 35.0 }, if pressed(Action::Details) { 1.0 } else { 0.0 });
-        if app.detail == Detail::None { fp::icon(canvas, "chevron-right", 316.0, 626.0, 15.0, st::INK); }
-        key(canvas, fonts, [12.0, 680.0, 218.0, st::KEY_H], button, true, pressed(Action::Toggle));
-        if let Some(next) = app.upcoming() {
-            if app.favorite_error.is_none() && app.detail == Detail::None {
-                let line = match &app.skipped {
-                    Some(title) => format!("Unavailable · Skipped {title}"),
-                    None => format!("Up next · {}", next.title),
-                };
-                st::words(canvas, fonts, &line, 20., 749., 320., st::INK);
-            }
-            key(canvas, fonts, [234.0, 680.0, 114.0, st::KEY_H], "Next", false, pressed(Action::Next));
-        }
-    }
-    fp::home_indicator(canvas);
-}
-
-fn download_status(canvas: &mut Canvas, fonts: &Typography, app: &App, y: f32) {
-    let status = if app.download.is_some() { Some("Downloading audio…") } else { app.download_note };
-    if let Some(status) = status {
-        st::words(canvas, fonts, status, st::EDGE + st::IN, y, 306.0, st::TILE_INK);
-    }
-}
 
 fn link_preview(fonts: &Typography, link: &str) -> String {
     if link.is_empty() { return "https://…".to_owned(); }
@@ -703,7 +548,9 @@ fn main() {
             app.favorite_error = Some("Couldn’t load favorites.");
         }
     }
+    app.action(Action::Panel(Panel::Discover));
     let mut held = None;
+    let mut swipe_start = None;
     let mut list_down = None;
     let mut on_keys = false;
     let mut focused = true;
@@ -711,20 +558,20 @@ fn main() {
     loop {
         dirty |= app.update();
         if focused { dirty |= app.list_frame(Instant::now()); }
-        let entering_link = app.detail == Detail::Link && app.download.is_none();
-        if focused && entering_link {
+        let typing = app.editing || (app.detail == Detail::Link && app.download.is_none());
+        if focused && typing {
             let (keys, changed) = app.keys.tick();
             dirty |= changed || !keys.is_empty();
             for key in keys { app.key_input(key); }
         }
         if focused && dirty {
-            draw(&mut canvas, &fonts, &key_fonts, &app, held);
+            pool::draw(&mut canvas, &fonts, &key_fonts, &app, held);
             screen.show_all(&canvas);
             dirty = false;
         }
         let timeout = if focused && app.detail == Detail::None && app.shelf().scroll.moving() {
             Duration::from_millis(16)
-        } else if entering_link {
+        } else if typing {
             Duration::from_millis(35)
         } else if focused && app.detail == Detail::Recording && app.player.as_ref().is_some_and(|p| p.state == State::Playing) {
             Duration::from_millis(55)
@@ -737,6 +584,7 @@ fn main() {
             Ok(event) if event.focus_gained() => { focused = true; app.refresh_library(); dirty = true; }
             Ok(event) if event.kind == LIFECYCLE && event.value == FOCUS_LOST => {
                 focused = false;
+                swipe_start = None;
                 list_down = None;
                 app.shelf_mut().scroll.cancel(Instant::now());
                 held = None;
@@ -745,7 +593,7 @@ fn main() {
             }
             Ok(event) if event.config_changed() => { fp::refresh(); dirty = true; }
             Ok(event) if focused => {
-                if entering_link {
+                if typing {
                     if let Some(key) = keyboard::from_event(&event) {
                         app.key_input(key);
                         dirty = true;
@@ -753,7 +601,7 @@ fn main() {
                     }
                     if event.kind == TOUCH_DOWN { on_keys = event.y >= keyboard::TOP; }
                     if on_keys && matches!(event.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
-                        let keys = app.keys.touch(event.kind, event.x, event.y, &app.link);
+                        let keys = app.keys.touch(event.kind, event.x, event.y, if app.editing { &app.query } else { &app.link });
                         for key in keys { app.key_input(key); }
                         if event.kind == TOUCH_UP { on_keys = false; }
                         dirty = true;
@@ -766,6 +614,9 @@ fn main() {
                 match event.kind {
                     TOUCH_DOWN => {
                         held = app.hit(event.x, event.y);
+                        swipe_start = (app.current.is_some() && (app.detail == Detail::Recording
+                            || matches!(held, Some(Action::Details | Action::Toggle))))
+                            .then_some((event.x, event.y));
                         list_down = None;
                         if app.detail == Detail::None && !app.shelf().tracks.is_empty()
                             && (ROW_TOP..ROW_TOP + app.list_height()).contains(&y)
@@ -799,6 +650,13 @@ fn main() {
                         dirty = true;
                     }
                     TOUCH_UP => {
+                        if let Some((x0,y0)) = swipe_start.take() {
+                            if x0 - event.x > (60. * fp::SCALE) as i32 && (event.y-y0).abs() < (38. * fp::SCALE) as i32 {
+                                held = None;
+                                app.action(Action::Next);
+                                dirty = true;
+                            }
+                        }
                         if let Some(action) = held.take() {
                             if app.hit(event.x, event.y) == Some(action) { app.action(action); }
                             dirty = true;
@@ -916,16 +774,16 @@ mod tests {
         let mut app = App { panel: Panel::Discover, ..App::default() };
         app.releases.tracks = rows("ABCDEFGHIJKLMNO");
         app.list_frame(Instant::now());
-        app.releases.scroll.set(5. * Shelf::stride() + 10.);
-        assert!(app.hit(180, 600) == Some(Action::Row(5)));
-        assert!(app.hit(640, 600) == Some(Action::Favorite(5)));
-        assert!(app.hit(180, 540).is_none());
-        assert!(app.hit(180, 1500).is_none());
+        app.releases.scroll.set(app.header() + 5. * ROW_HEIGHT + 10.);
+        assert!(app.hit(180, 201) == Some(Action::Row(5)));
+        assert!(app.hit(640, 201) == Some(Action::Favorite(5)));
+        assert!(app.hit(180, 172) == Some(Action::Row(5)));
+        assert!(app.hit(180, 1413).is_none());
         app.action(Action::Panel(Panel::Favorites));
         assert_eq!(app.shelf().scroll.offset(), 0.);
         app.action(Action::Panel(Panel::Discover));
         assert!(app.loading.is_none());
-        assert!(app.hit(180, 600) == Some(Action::Row(5)));
+        assert!(app.hit(180, 201) == Some(Action::Row(5)));
         app.releases.tracks.truncate(2);
         app.list_frame(Instant::now());
         assert_eq!(app.shelf().scroll.offset(), 0.);
@@ -944,11 +802,35 @@ mod tests {
     }
 
     #[test]
+    fn poolside_filters_and_sorts_without_changing_the_playing_track() {
+        let mut app = App { panel: Panel::Discover, ..App::default() };
+        let mut tracks = rows("CAB");
+        tracks[2].source = Source::Audius { id: "EWW0lyo".into() };
+        app.releases.append(Batch { tracks, next_page: 1 });
+        app.current = Some(app.releases.tracks[0].clone());
+        app.queue_panel = Panel::Discover;
+        app.action(Action::Sort);
+        assert_eq!(app.releases.tracks[0].title, "A");
+        assert_eq!(app.track().unwrap().title, "C");
+        app.query = "pOcKeT".into();
+        assert_eq!(app.results(), vec![1]);
+        assert!(app.hit(166, 300) == Some(Action::Row(1)));
+        assert!(app.hit(642, 300) == Some(Action::Favorite(1)));
+        app.action(Action::ClearSearch);
+        app.action(Action::Sort);
+        assert_eq!(app.releases.tracks[0].title, "C");
+        assert!(app.hit(620, 500) == Some(Action::Row(0)));
+        assert!(app.hit(635, 1340) == Some(Action::Toggle));
+        assert!(app.hit(100, 1340) == Some(Action::Details));
+        assert!(app.hit(110, 1470) == Some(Action::Panel(Panel::Library)));
+    }
+
+    #[test]
     fn heart_and_row_are_distinct() {
         let mut app = App { panel: Panel::Discover, ..App::default() };
         app.releases.tracks = rows("ABC");
-        assert!(app.hit(640, 600) == Some(Action::Favorite(0)));
-        assert!(app.hit(180, 600) == Some(Action::Row(0)));
+        assert!(app.hit(640, 722) == Some(Action::Favorite(0)));
+        assert!(app.hit(180, 722) == Some(Action::Row(0)));
         let data = serde_json::to_vec(&app.releases.tracks).unwrap();
         app.favorites.tracks = serde_json::from_slice(&data).unwrap();
         assert!(app.is_favorite(&app.releases.tracks[0]));
