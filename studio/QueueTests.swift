@@ -11,12 +11,21 @@ import AVFoundation
         try """
         import sys,json,pathlib
         job = json.load(open(sys.argv[1]))
+        assert job["engine"] == "flash"
         out = pathlib.Path(sys.argv[2])
         n = int(job['title'][:2])
         assert len(list(out.glob('*.mp3'))) == n-1
         (out / (job['title']+' - '+str(job['seed'])+'.mp3')).touch()
         """.write(to: script, atomically: true, encoding: .utf8)
         var base = Song()
+        precondition(base.engine == .flash)
+        var old = base
+        old.engine = nil
+        let legacy = try JSONDecoder().decode(Song.self, from: JSONEncoder().encode(old))
+        precondition(legacy.engine == nil)
+        old.engine = .step
+        let fallback = try AlbumPlan.make(old, lines: ["A", "B"], dynamic: false)
+        precondition(fallback.allSatisfy { $0.engine == .step })
         base.seed = 42
         let arc = try AlbumPlan.make(base, lines: ["A", "B", "C", "D", "E", "F"], dynamic: true)
         precondition(Set(arc.map(\.bpm)).count >= 4 && Set(arc.map(\.duration)).count >= 4)
@@ -71,6 +80,7 @@ import AVFoundation
             precondition(!studio.running && studio.shelf == album && studio.tracks.count == 2)
             let data = try Data(contentsOf: studio.base.appendingPathComponent("album.json"))
             let jobs = try JSONDecoder().decode([Song].self, from: data)
+            precondition(jobs.allSatisfy { $0.engine == .flash })
             precondition(jobs[0].language == nil && jobs[1].language == "es")
             precondition(jobs[1].seed == jobs[0].seed+1 && jobs[1].bpm == 155 && jobs[0].bpm == 95)
             precondition(jobs[0].duration == 108 && jobs[1].duration == 190)

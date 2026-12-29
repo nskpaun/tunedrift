@@ -1,7 +1,13 @@
 import SwiftUI
 import AVFoundation
 
+enum Engine: String, Codable {
+    case flash, step
+}
+
 struct Song: Codable {
+    // Older settings have no engine field and belong to ACE-Step.
+    var engine: Engine? = .flash
     var title = "Deep End"
     var prompt = "Technical clean electric guitar, two-hand tapping, bright harmonics and syncopated hybrid picking over punchy trap drums. Warm melodic bass, intricate verses, expansive final chorus, clean studio mix."
     var lyrics = ""
@@ -183,11 +189,16 @@ enum TrackRating: String, CaseIterable {
     func renderNext() {
         let track = queue.removeFirst()
         let job = Process()
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("ACE-Step-1.5")
-        job.currentDirectoryURL = root
-        job.executableURL = root.appendingPathComponent(".venv/bin/python")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if track.engine == .flash {
+            job.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        } else {
+            let root = home.appendingPathComponent("ACE-Step-1.5")
+            job.currentDirectoryURL = root
+            job.executableURL = root.appendingPathComponent(".venv/bin/python")
+        }
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = home.path + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["HF_HUB_OFFLINE"] = "1"
         job.environment = env
         let id = UUID().uuidString
@@ -221,7 +232,7 @@ enum TrackRating: String, CaseIterable {
                             self.status = self.cancelled ? "Album stopped" : "Album saved · \(self.total) tracks"
                         }
                     } else {
-                        self.status = child.terminationReason == .uncaughtSignal ? "Render stopped" : "Render failed. Open the log for details."
+                        self.status = self.cancelled || child.terminationReason == .uncaughtSignal ? "Render stopped" : "Render failed. Open the log for details."
                     }
                 }
             }
@@ -410,7 +421,18 @@ struct Desk: View {
                             $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         } || !(0...2147483647).contains(model.song.seed))
                 }
-                Text("ACE-Step 1.5 XL Turbo   ·   MLX 1.7B   ·   8 steps   ·   4/4").font(.caption.monospaced()).foregroundStyle(.secondary)
+                HStack {
+                    Picker("Engine", selection: Binding(get: { model.song.engine ?? .step },
+                                                         set: { model.song.engine = $0 })) {
+                        Text("ACE Music V1 Flash").tag(Engine.flash)
+                        Text("ACE-Step 1.5 XL Turbo").tag(Engine.step)
+                    }.fixedSize().disabled(model.running)
+                    Spacer()
+                    if model.song.engine == .flash {
+                        Link("ACE Music", destination: URL(string: "https://acemusic.ai")!)
+                    }
+                    Text("Local · MLX · 4/4").foregroundStyle(.secondary)
+                }.font(.caption)
             }.padding(28).frame(minWidth: 530)
             VStack(alignment: .leading, spacing: 16) {
                 HStack {

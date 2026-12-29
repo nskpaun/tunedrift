@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -17,7 +18,8 @@ def digest(path):
 
 def verify(path, job):
     metadata = json.loads(path.with_suffix(".json").read_text())
-    if metadata["seed"] != job["seed"] or metadata["title"] != job["title"]:
+    if (metadata["seed"] != job["seed"] or metadata["title"] != job["title"]
+            or metadata.get("engine", "step") != job.get("engine", "step")):
         raise ValueError(f"Wrong take: {path}")
     checksum = digest(path)
     if metadata.get("sha256", checksum) != checksum:
@@ -29,7 +31,8 @@ def verify(path, job):
     info = json.loads(probe)
     stream = info["streams"][0]
     seconds = float(info["format"]["duration"])
-    if stream["channels"] != 2 or stream["codec_name"] != "mp3" or abs(seconds - job["duration"]) > 0.15:
+    expected = metadata["actual_duration"] if metadata.get("engine") == "flash" else job["duration"]
+    if stream["channels"] != 2 or stream["codec_name"] != "mp3" or abs(seconds - expected) > 0.15:
         raise ValueError(f"Unexpected format or duration: {path}")
     subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-i", path,
                     "-f", "null", "-"], check=True)
@@ -38,11 +41,13 @@ def verify(path, job):
 
 def generate(job, folder):
     root = Path.home() / "ACE-Step-1.5"
+    flash = job.get("engine") == "flash"
+    python = sys.executable if flash else root / ".venv/bin/python"
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(scratch) / "song.json"
         source.write_text(json.dumps(job))
-        subprocess.run([root / ".venv/bin/python", Path(__file__).resolve().with_name("render.py"),
-                        source, folder.resolve()], cwd=root, check=True,
+        subprocess.run([python, Path(__file__).resolve().with_name("render.py"),
+                        source, folder.resolve()], cwd=None if flash else root, check=True,
                        env=dict(os.environ, HF_HUB_OFFLINE="1"))
 
 
@@ -68,6 +73,9 @@ def collect(folder, resume=False, takes=()):
                 raise ValueError(f"Settings without audio: {path}")
             generate(job, folder)
         checksum = verify(path, job)
+        if job.get("engine") == "flash":
+            metadata = json.loads(path.with_suffix(".json").read_text())
+            job = dict(job, actual_duration=metadata["actual_duration"])
         print(path.name, checksum)
         results.append((path, checksum, job))
     return results
@@ -87,7 +95,7 @@ def pack(folder, tracks, target):
                     if name in archive.namelist():
                         raise ValueError(f"Duplicate title: {title}")
                     archive.write(path, name)
-                    minutes, seconds = divmod(job["duration"], 60)
+                    minutes, seconds = divmod(round(job.get("actual_duration", job["duration"])), 60)
                     listing.append(f"{title}    {minutes}:{seconds:02}")
                     if job.get("lyrics"):
                         cues.append(title + "\n\n" + job["lyrics"].strip())
