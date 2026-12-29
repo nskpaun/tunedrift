@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Serialize, Deserialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::thread;
@@ -8,15 +8,26 @@ pub const AGENT: &str = "TuneDrift/0.2 (VioletOS)";
 const ENDPOINT: &str = "https://api.openverse.org/v1/audio/";
 const CDN: &str = "https://cdn.freesound.org/previews/";
 const TERMS: [&str; 4] = ["ambient music", "instrumental music", "lofi music", "synth music"];
-pub const MODES: [&str; 4] = ["Mix", "Ambient", "Beats", "AI search"];
+pub const MODES: [&str; 12] = [
+    "Mix", "Ambient", "Beats", "AI search", "Piano", "Jazz",
+    "Guitar", "Electronic", "Classical", "Hip hop", "Rock", "Cinematic",
+];
 
-#[derive(Clone, PartialEq, Eq)]
+fn query(mode: usize, seed: u64) -> &'static str {
+    const QUERIES: [&str; MODES.len()] = [
+        "", "ambient music", "lofi music", "AI generated music", "piano music", "jazz music",
+        "guitar music", "electronic music", "classical music", "hip hop music", "rock music", "cinematic music",
+    ];
+    if mode == 0 { TERMS[seed as usize % TERMS.len()] } else { QUERIES[mode] }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     Freesound { id: u64, url: String },
     Local(PathBuf),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Track {
     pub title: String,
     pub creator: String,
@@ -112,12 +123,7 @@ pub fn allow_network() -> Result<(), CatalogError> {
 
 pub fn discover(mode: usize, page: u32, seed: u64) -> Result<Batch, CatalogError> {
     allow_network()?;
-    let query = match mode {
-        1 => "ambient music",
-        2 => "lofi music",
-        3 => "AI generated music",
-        _ => TERMS[seed as usize % TERMS.len()],
-    };
+    let query = query(mode, seed);
     let url = format!("{ENDPOINT}?q={}&license=cc0&source=freesound&page_size=20&page={page}", query.replace(' ', "%20"));
     let response = violet::http::request_with_limit(
         "GET", &url, &[("Accept", "application/json"), ("User-Agent", AGENT)], &[], 1 << 20,
@@ -155,11 +161,13 @@ pub fn starter(mode: usize) -> Vec<Track> {
         (3, "AI, FS drums and sequence 3", "gis_sweden", 44_364, 701699, 1391542),
         (3, "AI and sequence 1", "gis_sweden", 66_461, 701697, 1391542),
     ];
-    let mut tracks = PICKS.iter().filter(|&&(category, ..)| match mode {
+    let mut tracks = PICKS.iter().filter(|&&(category, title, ..)| match mode {
         1 => category == 1,
         2 => category == 3,
         3 => category == 3,
-        _ => true,
+        4 => title.contains("Piano"),
+        7 => title.contains("Electronic"),
+        _ => mode == 0,
     }).map(|&(_, title, creator, duration, source_id, account)| Track {
         title: title.to_owned(),
         creator: creator.to_owned(),

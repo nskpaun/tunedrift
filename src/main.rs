@@ -24,18 +24,18 @@ const PAGE_SIZE: usize = 4;
 const ROW_TOP: f32 = 274.0;
 const ROW_HEIGHT: f32 = 64.0;
 const MORE_TOP: f32 = 544.0;
-const TABS: [&str; 2] = ["Library", "Discover"];
+const TABS: [&str; 3] = ["Library", "Favorites", "Discover"];
 const MAX_LINK: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Panel { #[default] Library, Discover }
+enum Panel { #[default] Library, Favorites, Discover }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Detail { #[default] None, Recording, Link }
+enum Detail { #[default] None, Recording, Link, Categories }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Panel(Panel), Mode(usize), Discover, Row(usize), Details, Back, Toggle,
+    Panel(Panel), Categories, Favorite(usize), LikeCurrent, Mode(usize), Discover, Row(usize), Details, Back, Toggle,
     Next, More, Previous, Link, SubmitLink, SaveRecording, RemoveRecording,
 }
 
@@ -51,6 +51,11 @@ struct Shelf {
 struct App {
     panel: Panel,
     local: Shelf,
+    favorites: Shelf,
+    favorites_unreadable: bool,
+    favorite_error: Option<&'static str>,
+    queue_panel: Panel,
+    failures: usize,
     detail: Detail,
     link: String,
     keys: Keyboard,
@@ -74,7 +79,45 @@ impl App {
     fn shelf(&self) -> &Shelf {
         match self.panel {
             Panel::Library => &self.local,
+            Panel::Favorites => &self.favorites,
             Panel::Discover => &self.shelves[self.mode],
+        }
+    }
+
+    fn saved(&mut self) -> &mut Shelf {
+        if self.panel == Panel::Favorites { &mut self.favorites } else { &mut self.local }
+    }
+
+    fn is_favorite(&self, track: &Track) -> bool {
+        self.favorites.tracks.iter().any(|other| other.source == track.source)
+    }
+
+    fn favorite(&mut self, track: Track) {
+        if self.favorites_unreadable { return; }
+        let mut tracks = self.favorites.tracks.clone();
+        if self.is_favorite(&track) {
+            tracks.retain(|t| t.source != track.source);
+        } else {
+            tracks.insert(0, track);
+        }
+        if library::save_favorites(&tracks).is_err() {
+            self.favorite_error = Some("Couldn’t save favorites. Try again.");
+            return;
+        }
+        self.favorite_error = None;
+        self.favorites.tracks = tracks;
+        if self.favorites.offset >= self.favorites.tracks.len() {
+            self.favorites.offset = self.favorites.offset.saturating_sub(PAGE_SIZE);
+        }
+        if self.queue_panel == Panel::Favorites {
+            if let Some(current) = self.track().cloned() {
+                let pos = self.favorites.tracks.iter().position(|t| t.source == current.source);
+                self.queue = self.favorites.tracks.clone();
+                self.playing = pos.unwrap_or_else(|| {
+                    self.queue.insert(0, current);
+                    0
+                });
+            }
         }
     }
 
@@ -113,7 +156,8 @@ impl App {
 
     fn keep_discovery_available(&mut self, message: &'static str) {
         if self.shelves[self.mode].tracks.is_empty() {
-            self.shelves[self.mode] = Shelf { tracks: catalog::starter(self.mode), starter: true, ..Shelf::default() };
+            let tracks = catalog::starter(self.mode);
+            self.shelves[self.mode] = Shelf { starter: !tracks.is_empty(), tracks, ..Shelf::default() };
         }
         self.note = Some(message);
     }
@@ -184,11 +228,18 @@ impl App {
             }
         }
         if let Some(player) = self.player.as_mut() {
-            dirty |= player.update();
+            let changed = player.update();
+            dirty |= changed;
             let elapsed = player.elapsed() / 1000;
             if elapsed != self.elapsed_seconds {
                 self.elapsed_seconds = elapsed;
                 dirty = true;
+            }
+            if changed {
+                let state = player.state;
+                if let Some(next) = advance(state, self.playing, self.queue.len(), &mut self.failures) {
+                    self.play_next(next);
+                }
             }
         }
         dirty
@@ -196,17 +247,40 @@ impl App {
 
     fn track(&self) -> Option<&Track> { self.queue.get(self.playing) }
 
+    // An unliked track may finish, but should never come around again.
+    fn play_next(&mut self, next: usize) {
+        if self.queue_panel == Panel::Favorites && self.track().is_some_and(|t| !self.is_favorite(t)) {
+            if self.favorites.tracks.is_empty() { return; }
+            self.queue = self.favorites.tracks.clone();
+            self.play(0);
+        } else {
+            self.play(next);
+        }
+    }
+
     fn play(&mut self, index: usize) {
         self.player = None;
         self.confirm_remove = false;
         self.remove_failed = false;
         self.elapsed_seconds = 0;
         self.playing = index;
+        if self.queue_panel == self.panel && self.shelf().tracks.get(index).is_some_and(|t| self.track().is_some_and(|c| c.source == t.source)) {
+            let offset = index / PAGE_SIZE * PAGE_SIZE;
+            if self.panel == Panel::Discover { self.shelves[self.mode].offset = offset; }
+            else { self.saved().offset = offset; }
+        }
         self.player = self.track().cloned().map(Playback::start);
     }
 
     fn action(&mut self, action: Action) {
         match action {
+            Action::Categories => self.detail = Detail::Categories,
+            Action::Favorite(index) => {
+                if let Some(t) = self.shelf().tracks.get(index).cloned() { self.favorite(t); }
+            }
+            Action::LikeCurrent => {
+                if let Some(t) = self.track().cloned() { self.favorite(t); }
+            }
             Action::Panel(panel) => {
                 self.panel = panel;
                 if panel == Panel::Library { self.refresh_library(); }
@@ -233,16 +307,19 @@ impl App {
                     }
                 }
             }
-            Action::Mode(mode) if mode != self.mode && self.loading.is_none() => {
+            Action::Mode(mode) if self.loading.is_none() => {
+                self.detail = Detail::None;
                 self.mode = mode;
                 self.note = None;
                 if self.shelf().tracks.is_empty() { self.discover(self.shelf().next_page.max(1)); }
             }
             Action::Discover => self.discover(self.shelf().next_page.max(1)),
             Action::Row(index) if index < self.shelf().tracks.len() => {
-                if self.track().is_some_and(|track| track.source == self.shelf().tracks[index].source) {
+                if self.queue_panel == self.panel && self.track().is_some_and(|track| track.source == self.shelf().tracks[index].source) {
                     self.action(Action::Toggle);
                 } else {
+                    self.queue_panel = self.panel;
+                    self.failures = 0;
                     self.queue = self.shelf().tracks.clone();
                     self.play(index);
                 }
@@ -258,6 +335,7 @@ impl App {
                 let Some(Source::Local(path)) = self.track().map(|track| &track.source) else { return; };
                 match std::fs::remove_file(path) {
                     Ok(()) => {
+                        if let Some(track) = self.track().cloned().filter(|t| self.is_favorite(t)) { self.favorite(track); }
                         self.player = None;
                         self.queue.clear();
                         self.detail = Detail::None;
@@ -269,18 +347,19 @@ impl App {
                     }
                 }
             }
-            Action::Previous => self.local.offset = self.local.offset.saturating_sub(PAGE_SIZE),
-            Action::More if self.panel == Panel::Library => self.local.offset += PAGE_SIZE,
+            Action::Previous => self.saved().offset = self.shelf().offset.saturating_sub(PAGE_SIZE),
+            Action::More if self.panel != Panel::Discover => self.saved().offset += PAGE_SIZE,
             Action::More if self.shelf().offset + PAGE_SIZE < self.shelf().tracks.len() => self.shelves[self.mode].offset += PAGE_SIZE,
             Action::More => self.discover(self.shelf().next_page.max(1)),
             Action::Next if self.queue.len() > 1 => {
                 self.detail = Detail::None;
-                self.play((self.playing + 1) % self.queue.len());
+                self.failures = 0;
+                self.play_next((self.playing + 1) % self.queue.len());
             }
             Action::Toggle => match self.player.as_mut() {
                 Some(player) if matches!(player.state, State::Playing | State::Paused) => player.toggle(),
                 Some(player) if player.state == State::Loading => self.player = None,
-                _ if self.playing < self.queue.len() => self.play(self.playing),
+                _ if self.playing < self.queue.len() => { self.failures = 0; self.play(self.playing); }
                 _ => {}
             },
             _ => {}
@@ -292,6 +371,12 @@ impl App {
         let y = pos_y as f32 / fp::SCALE;
         if self.detail != Detail::None && (8.0..72.0).contains(&x) && (30.0..90.0).contains(&y) {
             return Some(Action::Back);
+        }
+        if self.detail == Detail::Categories {
+            return (0..MODES.len()).find(|&i| {
+                let [left, top, w, h] = category_rect(i);
+                (left..left+w).contains(&x) && (top..top+h).contains(&y)
+            }).map(Action::Mode);
         }
         if self.detail == Detail::Link {
             return (self.download.is_none() && (12.0..348.0).contains(&x) && (324.0..387.0).contains(&y))
@@ -308,6 +393,7 @@ impl App {
             }
         }
         if self.detail == Detail::Recording {
+            if (12.0..348.0).contains(&x) && (90.0..146.0).contains(&y) { return Some(Action::LikeCurrent); }
             if (12.0..348.0).contains(&x) && (454.0..517.0).contains(&y) {
                 return match &self.track()?.source {
                     Source::Freesound { .. } if self.download.is_none() => Some(Action::SaveRecording),
@@ -318,13 +404,13 @@ impl App {
             return None;
         }
         if (102.0..158.0).contains(&y) && (12.0..348.0).contains(&x) {
-            let panel = if st::place_at(x, TABS.len()) == 0 { Panel::Library } else { Panel::Discover };
+            let panel = [Panel::Library, Panel::Favorites, Panel::Discover][st::place_at(x, TABS.len()).min(2)];
             return Some(Action::Panel(panel));
         }
         if (174.0..237.0).contains(&y) && (12.0..348.0).contains(&x) {
             return match self.panel {
                 Panel::Library => Some(Action::Link),
-                Panel::Discover if self.loading.is_none() && y < 230.0 => Some(Action::Mode(st::place_at(x, MODES.len()))),
+                Panel::Discover if self.loading.is_none() => Some(Action::Categories),
                 _ => None,
             };
         }
@@ -340,13 +426,13 @@ impl App {
             for slot in 0..PAGE_SIZE {
                 let row_y = ROW_TOP + slot as f32 * stride;
                 if shelf.offset + slot < shelf.tracks.len() && (row_y..row_y + ROW_HEIGHT).contains(&y) {
-                    return Some(Action::Row(shelf.offset + slot));
+                    return Some(if x >= 298.0 { Action::Favorite(shelf.offset + slot) } else { Action::Row(shelf.offset + slot) });
                 }
             }
             if (MORE_TOP..MORE_TOP + 52.0).contains(&y) {
                 match self.panel {
-                    Panel::Library if (12.0..176.0).contains(&x) && shelf.offset > 0 => return Some(Action::Previous),
-                    Panel::Library if (184.0..348.0).contains(&x) && shelf.offset + PAGE_SIZE < shelf.tracks.len() => return Some(Action::More),
+                    Panel::Library | Panel::Favorites if (12.0..176.0).contains(&x) && shelf.offset > 0 => return Some(Action::Previous),
+                    Panel::Library | Panel::Favorites if (184.0..348.0).contains(&x) && shelf.offset + PAGE_SIZE < shelf.tracks.len() => return Some(Action::More),
                     Panel::Discover if !shelf.tracks.is_empty() => return Some(Action::More),
                     _ => {}
                 }
@@ -354,6 +440,23 @@ impl App {
         }
         None
     }
+}
+
+fn advance(state: State, index: usize, len: usize, failures: &mut usize) -> Option<usize> {
+    if len == 0 { return None; }
+    match state {
+        State::Ended => *failures = 0,
+        State::Failed => {
+            *failures += 1;
+            if *failures >= len { return None; }
+        }
+        _ => return None,
+    }
+    Some((index + 1) % len)
+}
+
+fn category_rect(index: usize) -> [f32; 4] {
+    [12.0 + 172.0 * (index % 2) as f32, 115.0 + 92.0 * (index / 2) as f32, 164.0, 78.0]
 }
 
 fn key(canvas: &mut Canvas, fonts: &Typography, rect: [f32; 4], label: &str, dark: bool, held: bool) {
@@ -369,6 +472,7 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
         Detail::None => TITLE,
         Detail::Recording => "Recording",
         Detail::Link => "Download link",
+        Detail::Categories => "Categories",
     };
     st::name(canvas, fonts, title, st::NAME_TOP);
     let pressed = |action| held == Some(action);
@@ -376,6 +480,13 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
         let bg = if pressed(Action::Back) { st::PRESSED } else { st::TILE };
         canvas.round_rect(st::rect(12.0, 38.0, 44.0, 44.0), st::KEY_RADIUS * fp::SCALE, bg);
         fp::icon(canvas, "chevron-left", 26.0, 52.0, 16.0, st::INK);
+    }
+    if app.detail == Detail::Categories {
+        for (i, name) in MODES.iter().enumerate() {
+            key(canvas, fonts, category_rect(i), name, i == app.mode, pressed(Action::Mode(i)));
+        }
+        fp::home_indicator(canvas);
+        return;
     }
     if app.detail == Detail::Link {
         st::row(canvas, fonts, 126.0, 86.0, "Direct MP3 or WAV link", &link_preview(fonts, &app.link), st::TILE_INK, 0.0, 0.0);
@@ -391,6 +502,8 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
     }
     if app.detail == Detail::Recording {
         if let Some(track) = app.track() {
+            let liked = app.is_favorite(track);
+            key(canvas, fonts, [12., 90., 336., 56.], if liked { "Remove from favorites" } else { "Add to favorites" }, liked, pressed(Action::LikeCurrent));
             st::row(canvas, fonts, 152.0, 86.0, &track.title, &track.creator, st::TILE_INK, 0.0, 0.0);
             if let Source::Freesound { id, .. } = &track.source {
                 st::row(canvas, fonts, 244.0, 86.0, "CC0 1.0", "Shared under a public domain dedication", st::TILE_INK, 0.0, 0.0);
@@ -409,16 +522,22 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
         }
     } else {
         let shelf = app.shelf();
-        let tab = usize::from(app.panel == Panel::Discover);
+        let tab = app.panel as usize;
         st::places(canvas, fonts, 102.0, &TABS, tab as f32, tab);
-        if app.panel == Panel::Library {
-            key(canvas, fonts, [12.0, 174.0, 336.0, 63.0], "Download from a link", app.track().is_none(), pressed(Action::Link));
-            download_status(canvas, fonts, app, 246.0);
-            if shelf.tracks.is_empty() {
-                st::row(canvas, fonts, ROW_TOP, 86.0,
-                    if app.library_error { "Can’t open the library" } else { "No downloads yet" },
-                    if app.library_error { "Tap Library to try again" } else { "Save audio to listen offline" },
-                    st::TILE_INK, 0.0, 0.0);
+        if app.panel != Panel::Discover {
+            if app.panel == Panel::Favorites {
+                let count = shelf.tracks.len();
+                let text = match count { 0 => "Tap a heart to save a track".into(), 1 => "1 favorite".into(), _ => format!("{count} favorites") };
+                st::row(canvas, fonts, 174., 63., &text, "Plays in order, then repeats", st::TILE_INK, 0., 0.);
+            } else {
+                key(canvas, fonts, [12.0, 174.0, 336.0, 63.0], "Download from a link", app.track().is_none(), pressed(Action::Link));
+                download_status(canvas, fonts, app, 246.0);
+                if shelf.tracks.is_empty() {
+                    st::row(canvas, fonts, ROW_TOP, 86.0,
+                        if app.library_error { "Can’t open the library" } else { "No downloads yet" },
+                        if app.library_error { "Tap Library to try again" } else { "Save audio to listen offline" },
+                        st::TILE_INK, 0.0, 0.0);
+                }
             }
             if shelf.offset > 0 {
                 key(canvas, fonts, [12.0, MORE_TOP, 164.0, 52.0], "Previous page", false, pressed(Action::Previous));
@@ -427,7 +546,7 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
                 key(canvas, fonts, [184.0, MORE_TOP, 164.0, 52.0], "Next page", false, pressed(Action::More));
             }
         } else {
-            st::places(canvas, fonts, 174.0, &MODES, app.mode as f32, app.mode);
+            key(canvas, fonts, [12., 174., 336., 63.], &format!("Categories · {}", MODES[app.mode]), false, pressed(Action::Categories));
             let caption = if shelf.starter && app.note.is_some() { "Starter picks · Live search paused" }
                 else if shelf.starter { "Starter picks · Freesound" }
                 else if app.mode == 3 { "AI search · Matches may vary" }
@@ -454,15 +573,23 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
             let index = shelf.offset + slot;
             let current = app.track().is_some_and(|active| active.source == track.source);
             let y = ROW_TOP + (ROW_HEIGHT + st::gap()) * slot as f32;
-            let trail = if current { 80.0 } else if track.duration > 0 { 58.0 } else { 0.0 };
+            let trail = if current || track.duration > 0 { 105.0 } else { 52.0 };
             st::row(canvas, fonts, y, ROW_HEIGHT, &track.title, &track.creator, st::TILE_INK, trail,
                 if pressed(Action::Row(index)) { 1.0 } else { 0.0 });
+            let liked = app.is_favorite(track);
+            if liked || pressed(Action::Favorite(index)) {
+                canvas.round_rect(st::rect(304., y + 13., 38., 38.), 19. * fp::SCALE, st::INK);
+            }
+            fp::icon(canvas, "heart", 313., y + 22., 20., if liked || pressed(Action::Favorite(index)) { 0xffffffff } else { st::INK });
             if current {
-                st::words(canvas, fonts, "Selected", 269.0, y + 22.0, 70.0, st::INK);
+                st::words(canvas, fonts, "Now", 252.0, y + 22.0, 44.0, st::INK);
             } else if track.duration > 0 {
-                st::words(canvas, fonts, &time(track.duration / 1000), 291.0, y + 22.0, 46.0, st::TILE_INK);
+                st::words(canvas, fonts, &time(track.duration / 1000), 248.0, y + 22.0, 48.0, st::TILE_INK);
             }
         }
+    }
+    if let Some(error) = app.favorite_error {
+        st::words(canvas, fonts, error, 20., 749., 320., st::INK);
     }
     if let Some(track) = app.track() {
         let state = app.player.as_ref().map(|player| player.state);
@@ -514,6 +641,13 @@ fn main() {
     let mut canvas = screen.canvas();
     let mut app = App::default();
     app.refresh_library();
+    match library::favorites() {
+        Ok(tracks) => app.favorites.tracks = tracks,
+        Err(_) => {
+            app.favorites_unreadable = true;
+            app.favorite_error = Some("Couldn’t load favorites.");
+        }
+    }
     let mut held = None;
     let mut on_keys = false;
     let mut focused = true;
@@ -584,5 +718,65 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_cycles_without_spinning_on_bad_files() {
+        let mut failures = 0;
+        assert_eq!(advance(State::Ended, 3, 6, &mut failures), Some(4));
+        assert_eq!(advance(State::Ended, 5, 6, &mut failures), Some(0));
+        assert_eq!(advance(State::Ended, 0, 1, &mut failures), Some(0));
+        assert_eq!(advance(State::Paused, 0, 2, &mut failures), None);
+        assert_eq!(advance(State::Failed, 0, 2, &mut failures), Some(1));
+        assert_eq!(advance(State::Failed, 1, 2, &mut failures), None);
+        assert_eq!(advance(State::Ended, 1, 2, &mut failures), Some(0));
+        assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn decoder_advances_twice_without_taps() {
+        let dir = std::env::temp_dir().join(format!("tunedrift-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut app = App::default();
+        // Two short silent 8 kHz mono WAVs. Exercise actual decoder, worker and event handling.
+        let mut wav = b"RIFF\x64\x06\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x40\x06\0\0".to_vec();
+        wav.resize(1644, 0);
+        for name in ["first", "second"] {
+            let path = dir.join(format!("{name}.wav"));
+            std::fs::write(&path, &wav).unwrap();
+            app.local.tracks.push(Track { title: name.into(), creator: String::new(), duration: 100, source: Source::Local(path) });
+        }
+        app.action(Action::Row(0));
+        for index in [1, 0] {
+            let start = Instant::now();
+            while app.playing != index {
+                app.update();
+                assert!(start.elapsed() < Duration::from_secs(4));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn category_buttons_and_hearts_are_distinct() {
+        let mut app = App { panel: Panel::Discover, detail: Detail::Categories, ..App::default() };
+        for i in 0..MODES.len() {
+            let [x, y, w, h] = category_rect(i);
+            assert!(app.hit(((x+w/2.)*fp::SCALE) as i32, ((y+h/2.)*fp::SCALE) as i32) == Some(Action::Mode(i)));
+        }
+        app.detail = Detail::None;
+        app.shelves[0].tracks = catalog::starter(0);
+        assert!(app.hit(640, 600) == Some(Action::Favorite(0)));
+        assert!(app.hit(180, 600) == Some(Action::Row(0)));
+        let data = serde_json::to_vec(&app.shelves[0].tracks).unwrap();
+        app.favorites.tracks = serde_json::from_slice(&data).unwrap();
+        assert!(app.is_favorite(&app.shelves[0].tracks[0]));
     }
 }

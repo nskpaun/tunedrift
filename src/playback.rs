@@ -171,7 +171,8 @@ fn play(source: &Source, control: &Control, send: &mpsc::Sender<Update>) -> Resu
         }
     };
     if control.stop.load(Relaxed) { return Ok(()); }
-    let mut audio = File::options().write(true).custom_flags(0o4000).open("/dev/violet/audio")?;
+    let sink = if cfg!(test) { "/dev/null" } else { "/dev/violet/audio" };
+    let mut audio = File::options().write(true).custom_flags(0o4000).open(sink)?;
     let mut converter = Pcm::default();
     let mut samples = Vec::with_capacity(9600);
     let mut ready = false;

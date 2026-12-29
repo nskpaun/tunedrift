@@ -6,6 +6,13 @@ A music player for VioletOS. Browse CC0 recordings from Freesound through Openve
 
 Look for **tunedrift** by **nskpaun** in the Violet App Store on an AArch64 phone. You can also find the [latest release](https://github.com/nskpaun/tunedrift/releases/latest) here.
 
+## Playback and favorites
+
+- Tap a title to play the list in order. Tune Drift advances across pages and repeats the list when it reaches the end. A single track repeats. Pause stops automatic playback until you resume.
+- Tap a heart to add or remove a favorite without interrupting playback. Open **Favorites** to play those tracks together. Online favorites still need a connection. Use **Save for offline** to download a copy.
+- In **Discover**, tap **Categories** for Mix, Ambient, Beats, AI search, Piano, Jazz, Guitar, Electronic, Classical, Hip hop, Rock, and Cinematic. These are search terms. Results depend on available CC0 recordings.
+- The player skips unavailable recordings and stops if an entire list fails. Listening to online tracks uses data, including on repeats.
+
 ## Listen offline
 
 1. Open **Discover** to browse recordings or choose **Download from a link**.

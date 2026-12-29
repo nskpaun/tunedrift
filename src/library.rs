@@ -155,3 +155,29 @@ pub fn download(url: &str, title: &str) -> Result<(), DownloadError> {
     }
     result
 }
+
+const FAVORITES: &str = "/data/tunedrift/favorites.json";
+
+pub fn favorites() -> io::Result<Vec<Track>> {
+    let bytes = match fs::read(FAVORITES) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut list: Vec<Track> = serde_json::from_slice(&bytes)?;
+    list.retain(|track| match &track.source {
+        Source::Local(path) => path.parent() == Some(Path::new(DOWNLOADS)) && path.is_file(),
+        Source::Freesound { url, .. } => url.starts_with("https://cdn.freesound.org/previews/"),
+    });
+    Ok(list)
+}
+
+pub fn save_favorites(tracks: &[Track]) -> io::Result<()> {
+    fs::create_dir_all("/data/tunedrift")?;
+    let temp = "/data/tunedrift/favorites.tmp";
+    let mut file = File::create(temp)?;
+    file.write_all(&serde_json::to_vec(tracks)?)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temp, FAVORITES)
+}
