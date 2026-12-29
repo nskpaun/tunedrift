@@ -30,7 +30,7 @@ Choose **Upload on Audius**. Studio opens the Audius upload page in Chrome (or t
 
 ## Listen on VioletOS
 
-Open **Discover** or tap **Refresh** after Audius finishes processing and indexing. The catalog uses Audius's public profile endpoint and excludes private, gated and non-streamable results. Tap a song for playback or a heart to save a favorite. Next and autoplay follow the current batch. Use **More releases** to browse further. Audius favorites require a connection. This player supports MP3 streams under 64 MiB.
+Open **Discover** and tap **Refresh** after Audius finishes processing and indexing. The catalog uses Audius's public profile endpoint and excludes private, gated and non-streamable results. Tap a song for playback or a heart to save a favorite. Swipe vertically through Library, Favorites or Discover. Each tab remembers its position. Discover loads older releases as you scroll, and Refresh returns to the latest. The player stays in place while you browse. Next and autoplay follow the loaded queue. Audius favorites require a connection. This player supports MP3 streams under 64 MiB.
 
 **Library** retains previous downloads and accepts direct HTTPS MP3 or WAV links you have permission to save. Audius page links are for sharing, not direct downloads. Existing Freesound favorites remain available.
 

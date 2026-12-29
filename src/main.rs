@@ -22,10 +22,10 @@ use violet::keyboard::{self, Key, Keyboard};
 use violet::{Canvas, Fonts, Screen};
 
 const TITLE: &str = "Tune Drift";
-const PAGE_SIZE: usize = 4;
 const ROW_TOP: f32 = 274.0;
 const ROW_HEIGHT: f32 = 64.0;
-const MORE_TOP: f32 = 544.0;
+const PLAYER_TOP: f32 = 596.0;
+const LIST_BOTTOM: f32 = 746.0;
 const TABS: [&str; 3] = ["Library", "Favorites", "Discover"];
 const MAX_LINK: usize = 4096;
 
@@ -38,14 +38,43 @@ enum Detail { #[default] None, Recording, Link }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Panel(Panel), Favorite(usize), LikeCurrent, Discover, Row(usize), Details, Back, Toggle,
-    Next, More, Previous, Link, SubmitLink, SaveRecording, RemoveRecording,
+    Next, Link, SubmitLink, SaveRecording, RemoveRecording,
 }
 
-#[derive(Default)]
 struct Shelf {
     tracks: Vec<Track>,
     next_page: u32,
-    offset: usize,
+    scroll: fp::scroll::Scroller,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self { tracks: Vec::new(), next_page: 1, scroll: fp::scroll::Scroller::new(1., 0.) }
+    }
+}
+
+impl Shelf {
+    fn stride() -> f32 { ROW_HEIGHT + st::gap() }
+
+    fn limit(&self, height: f32) -> f32 {
+        (self.tracks.len() as f32 * Self::stride() - st::gap() - height).max(0.)
+    }
+
+    fn visible(&self, height: f32) -> std::ops::Range<usize> {
+        let y = self.scroll.shown();
+        let start = (y / Self::stride()).floor() as usize;
+        let end = ((y + height) / Self::stride()).ceil() as usize;
+        start.min(self.tracks.len())..end.min(self.tracks.len())
+    }
+
+    fn append(&mut self, batch: Batch) {
+        for track in batch.tracks {
+            if !self.tracks.iter().any(|old| old.source == track.source) {
+                self.tracks.push(track);
+            }
+        }
+        self.next_page = batch.next_page;
+    }
 }
 
 #[derive(Default)]
@@ -67,6 +96,7 @@ struct App {
     remove_failed: bool,
     releases: Shelf,
     loading: Option<Receiver<Result<Batch, CatalogError>>>,
+    loading_page: u32,
     retry_after: Option<Instant>,
     note: Option<&'static str>,
     current: Option<Track>,
@@ -90,8 +120,33 @@ impl App {
         }
     }
 
-    fn saved(&mut self) -> &mut Shelf {
-        if self.panel == Panel::Favorites { &mut self.favorites } else { &mut self.local }
+    fn shelf_mut(&mut self) -> &mut Shelf {
+        match self.panel {
+            Panel::Library => &mut self.local,
+            Panel::Favorites => &mut self.favorites,
+            Panel::Discover => &mut self.releases,
+        }
+    }
+
+    fn list_height(&self) -> f32 {
+        (if self.current.is_some() { PLAYER_TOP } else { LIST_BOTTOM }) - ROW_TOP
+    }
+
+    fn list_frame(&mut self, now: Instant) -> bool {
+        if self.detail != Detail::None { return false; }
+        let height = self.list_height();
+        let limit = self.shelf().limit(height);
+        let scroll = &mut self.shelf_mut().scroll;
+        scroll.resize(height, limit);
+        let changed = scroll.step(now);
+        let near_end = scroll.offset() >= limit - 2. * Shelf::stride();
+        if self.panel == Panel::Discover && near_end && self.releases.next_page > 1
+            && self.loading.is_none() && self.note.is_none()
+        {
+            self.discover(self.releases.next_page);
+            return true;
+        }
+        changed
     }
 
     fn is_favorite(&self, track: &Track) -> bool {
@@ -125,9 +180,6 @@ impl App {
             });
         }
         self.favorites.tracks = tracks;
-        if self.favorites.offset >= self.favorites.tracks.len() {
-            self.favorites.offset = self.favorites.offset.saturating_sub(PAGE_SIZE);
-        }
         if self.panel == Panel::Favorites { self.follow_visible_track(); }
     }
 
@@ -135,7 +187,6 @@ impl App {
         match library::tracks() {
             Ok(tracks) => {
                 self.library_error = false;
-                if self.local.offset >= tracks.len() { self.local.offset = 0; }
                 self.local.tracks = tracks;
                 if self.panel == Panel::Library { self.follow_visible_track(); }
             }
@@ -172,6 +223,7 @@ impl App {
             return;
         }
         let (send, result) = mpsc::channel();
+        self.loading_page = page;
         self.loading = Some(result);
         self.note = None;
         thread::spawn(move || {
@@ -192,8 +244,10 @@ impl App {
                 dirty = true;
                 match batch {
                     Ok(batch) => {
-                        self.note = batch.tracks.is_empty().then_some("No public releases on this page.");
-                        self.releases = Shelf { tracks: batch.tracks, next_page: batch.next_page, ..Shelf::default() };
+                        if self.loading_page == 1 { self.releases = Shelf::default(); }
+                        self.releases.append(batch);
+                        self.note = (self.releases.tracks.is_empty() && self.releases.next_page == 1)
+                            .then_some("No public releases yet.");
                         if self.panel == Panel::Discover { self.follow_visible_track(); }
                     }
                     Err(CatalogError::Permission) => self.note = Some("Allow internet access in VioletOS to discover music."),
@@ -222,7 +276,7 @@ impl App {
                         if self.detail == Detail::Link {
                             self.detail = Detail::None;
                             self.panel = Panel::Library;
-                            self.local.offset = 0;
+                            self.local.scroll.set(0.);
                             self.link.clear();
                         }
                     }
@@ -262,7 +316,7 @@ impl App {
     fn follow_visible_track(&mut self) {
         if let Some(current) = self.track() {
             let shelf = self.shelf();
-            if shelf.tracks.iter().skip(shelf.offset).take(PAGE_SIZE).any(|t| t.source == current.source) {
+            if shelf.tracks[shelf.visible(self.list_height())].iter().any(|t| t.source == current.source) {
                 self.select_list();
             }
         }
@@ -305,12 +359,6 @@ impl App {
     fn play(&mut self, index: usize) {
         self.current = Some(self.queue()[index].clone());
         self.successor = None;
-        let offset = index / PAGE_SIZE * PAGE_SIZE;
-        match self.queue_panel {
-            Panel::Discover => self.releases.offset = offset,
-            Panel::Library => self.local.offset = offset,
-            Panel::Favorites => self.favorites.offset = offset,
-        }
         self.restart();
     }
 
@@ -333,7 +381,7 @@ impl App {
             }
             Action::Panel(panel) => {
                 self.panel = panel;
-                if panel == Panel::Discover { self.discover(1); }
+                if panel == Panel::Discover && self.releases.tracks.is_empty() { self.discover(1); }
                 if panel == Panel::Library { self.refresh_library(); }
             }
             Action::Link => {
@@ -391,10 +439,6 @@ impl App {
                     }
                 }
             }
-            Action::Previous => self.saved().offset = self.shelf().offset.saturating_sub(PAGE_SIZE),
-            Action::More if self.panel != Panel::Discover => self.saved().offset += PAGE_SIZE,
-            Action::More if self.shelf().offset + PAGE_SIZE < self.shelf().tracks.len() => self.releases.offset += PAGE_SIZE,
-            Action::More => self.discover(self.shelf().next_page.max(1)),
             Action::Next if self.upcoming().is_some() => {
                 self.failures = 0;
                 self.skipped = None;
@@ -408,7 +452,7 @@ impl App {
             },
             _ => {}
         }
-        if matches!(action, Action::Panel(_) | Action::More | Action::Previous) {
+        if matches!(action, Action::Panel(_)) {
             self.follow_visible_track();
         }
     }
@@ -456,27 +500,17 @@ impl App {
             };
         }
         let shelf = self.shelf();
-        if self.panel == Panel::Discover && self.loading.is_some() { return None; }
+        if self.panel == Panel::Discover && self.loading.is_some() && self.loading_page == 1 { return None; }
         if self.panel == Panel::Discover && shelf.tracks.is_empty()
             && (414.0..477.0).contains(&y) && (16.0..344.0).contains(&x)
         {
-            return Some(Action::More);
+            return Some(Action::Discover);
         }
-        if (8.0..352.0).contains(&x) {
-            let stride = ROW_HEIGHT + st::gap();
-            for slot in 0..PAGE_SIZE {
-                let row_y = ROW_TOP + slot as f32 * stride;
-                if shelf.offset + slot < shelf.tracks.len() && (row_y..row_y + ROW_HEIGHT).contains(&y) {
-                    return Some(if x >= 298.0 { Action::Favorite(shelf.offset + slot) } else { Action::Row(shelf.offset + slot) });
-                }
-            }
-            if (MORE_TOP..MORE_TOP + 52.0).contains(&y) {
-                match self.panel {
-                    Panel::Library | Panel::Favorites if (12.0..176.0).contains(&x) && shelf.offset > 0 => return Some(Action::Previous),
-                    Panel::Library | Panel::Favorites if (184.0..348.0).contains(&x) && shelf.offset + PAGE_SIZE < shelf.tracks.len() => return Some(Action::More),
-                    Panel::Discover if !shelf.tracks.is_empty() => return Some(Action::More),
-                    _ => {}
-                }
+        if (8.0..352.0).contains(&x) && (ROW_TOP..ROW_TOP + self.list_height()).contains(&y) {
+            let at = y - ROW_TOP + shelf.scroll.shown();
+            let index = (at / Shelf::stride()) as usize;
+            if at >= 0. && index < shelf.tracks.len() && at % Shelf::stride() < ROW_HEIGHT {
+                return Some(if x >= 298.0 { Action::Favorite(index) } else { Action::Row(index) });
             }
         }
         None
@@ -560,36 +594,25 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
                         st::TILE_INK, 0.0, 0.0);
                 }
             }
-            if shelf.offset > 0 {
-                key(canvas, fonts, [12.0, MORE_TOP, 164.0, 52.0], "Previous page", false, pressed(Action::Previous));
-            }
-            if shelf.offset + PAGE_SIZE < shelf.tracks.len() {
-                key(canvas, fonts, [184.0, MORE_TOP, 164.0, 52.0], "Next page", false, pressed(Action::More));
-            }
         } else {
             key(canvas, fonts, [12., 174., 336., 63.], "Refresh · @swimclub", false, pressed(Action::Discover));
-            let caption = if shelf.tracks.is_empty() { "Swim Club on Audius" }
+            let caption = if app.loading.is_some() { "Loading releases…" }
                 else { app.note.unwrap_or("Swim Club on Audius") };
             st::words(canvas, fonts, caption, st::EDGE + st::IN, 246.0, 306.0, st::TILE_INK);
             if shelf.tracks.is_empty() {
                 stage::banner(canvas, 277);
                 if app.loading.is_none() {
-                    key(canvas, fonts, [16.0, 414.0, 328.0, 63.0], if shelf.next_page > 1 { "More releases" } else { "Check for releases" }, app.track().is_none(), pressed(Action::Discover));
+                    key(canvas, fonts, [16.0, 414.0, 328.0, 63.0], "Check for releases", app.track().is_none(), pressed(Action::Discover));
                 }
-                if let Some(note) = app.note {
-                    st::words(canvas, fonts, note, st::EDGE + st::IN, 496.0, 306.0, st::TILE_INK);
-                }
-            } else {
-                let label = if app.loading.is_some() { "Loading…" }
-                    else if shelf.offset + PAGE_SIZE < shelf.tracks.len() || shelf.next_page > 1 { "More releases" }
-                    else { "Back to latest" };
-                key(canvas, fonts, [12.0, MORE_TOP, 336.0, 52.0], label, false, pressed(Action::More));
             }
         }
-        for (slot, track) in shelf.tracks.iter().skip(shelf.offset).take(PAGE_SIZE).enumerate() {
-            let index = shelf.offset + slot;
+        let clip = canvas.clip();
+        let height = app.list_height();
+        canvas.set_clip(clip.intersect(st::rect(0., ROW_TOP, 360., height)));
+        for index in shelf.visible(height) {
+            let track = &shelf.tracks[index];
             let current = app.track().is_some_and(|active| active.source == track.source);
-            let y = ROW_TOP + (ROW_HEIGHT + st::gap()) * slot as f32;
+            let y = ROW_TOP + Shelf::stride() * index as f32 - shelf.scroll.shown();
             let trail = if current || track.duration > 0 { 105.0 } else { 52.0 };
             st::row(canvas, fonts, y, ROW_HEIGHT, &track.title, &track.creator, st::TILE_INK, trail,
                 if pressed(Action::Row(index)) { 1.0 } else { 0.0 });
@@ -604,6 +627,13 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
                 st::words(canvas, fonts, &time(track.duration / 1000), 248.0, y + 22.0, 48.0, st::TILE_INK);
             }
         }
+        let limit = shelf.limit(height);
+        if limit > 0. {
+            let size = (height * height / (height + limit)).max(24.);
+            let top = ROW_TOP + (height - size) * (shelf.scroll.shown() / limit).clamp(0., 1.);
+            canvas.round_rect(st::rect(352., top, 3., size), 1.5 * fp::SCALE, st::TILE_INK);
+        }
+        canvas.set_clip(clip);
     }
     if let Some(error) = app.favorite_error {
         st::words(canvas, fonts, error, 20., 749., 320., st::INK);
@@ -674,11 +704,13 @@ fn main() {
         }
     }
     let mut held = None;
+    let mut list_down = None;
     let mut on_keys = false;
     let mut focused = true;
     let mut dirty = true;
     loop {
         dirty |= app.update();
+        if focused { dirty |= app.list_frame(Instant::now()); }
         let entering_link = app.detail == Detail::Link && app.download.is_none();
         if focused && entering_link {
             let (keys, changed) = app.keys.tick();
@@ -690,7 +722,9 @@ fn main() {
             screen.show_all(&canvas);
             dirty = false;
         }
-        let timeout = if entering_link {
+        let timeout = if focused && app.detail == Detail::None && app.shelf().scroll.moving() {
+            Duration::from_millis(16)
+        } else if entering_link {
             Duration::from_millis(35)
         } else if focused && app.detail == Detail::Recording && app.player.as_ref().is_some_and(|p| p.state == State::Playing) {
             Duration::from_millis(55)
@@ -703,6 +737,8 @@ fn main() {
             Ok(event) if event.focus_gained() => { focused = true; app.refresh_library(); dirty = true; }
             Ok(event) if event.kind == LIFECYCLE && event.value == FOCUS_LOST => {
                 focused = false;
+                list_down = None;
+                app.shelf_mut().scroll.cancel(Instant::now());
                 held = None;
                 on_keys = false;
                 app.keys.cancel();
@@ -724,9 +760,38 @@ fn main() {
                         continue;
                     }
                 }
+                let now = Instant::now();
+                let stamp = fp::scroll::stamp(event.t_us, now);
+                let y = event.y as f32 / fp::SCALE;
                 match event.kind {
                     TOUCH_DOWN => {
                         held = app.hit(event.x, event.y);
+                        list_down = None;
+                        if app.detail == Detail::None && !app.shelf().tracks.is_empty()
+                            && (ROW_TOP..ROW_TOP + app.list_height()).contains(&y)
+                        {
+                            list_down = Some(y);
+                            if app.shelf_mut().scroll.down(y, stamp, now) { held = None; }
+                        }
+                        dirty = true;
+                    }
+                    TOUCH_MOVE | TOUCH_UP if list_down.is_some() => {
+                        let scroll = &mut app.shelf_mut().scroll;
+                        if scroll.tracking() || (y - list_down.unwrap()).abs() > fp::tokens::gesture::SLOP {
+                            held = None;
+                            scroll.moved(y, stamp);
+                        } else {
+                            scroll.sample(y, stamp);
+                        }
+                        if event.kind == TOUCH_UP {
+                            list_down = None;
+                            scroll.up(stamp, now);
+                            if let Some(action) = held.take() {
+                                if app.hit(event.x, event.y) == Some(action) { app.action(action); }
+                            }
+                        } else if held != app.hit(event.x, event.y) {
+                            held = None;
+                        }
                         dirty = true;
                     }
                     TOUCH_MOVE if held.is_some() && app.hit(event.x, event.y) != held => {
@@ -759,7 +824,7 @@ mod tests {
         app.action(Action::Row(3));
         app.finish(State::Ended);
         assert_eq!(title(&app), "E");
-        assert_eq!(app.local.offset, 4);
+        assert_eq!(app.local.scroll.offset(), 0.);
         app.action(Action::Next);
         assert_eq!(title(&app), "F");
         app.finish(State::Ended);
@@ -844,6 +909,38 @@ mod tests {
         }
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scrolled_rows_match_touch_and_remember_each_tab() {
+        let mut app = App { panel: Panel::Discover, ..App::default() };
+        app.releases.tracks = rows("ABCDEFGHIJKLMNO");
+        app.list_frame(Instant::now());
+        app.releases.scroll.set(5. * Shelf::stride() + 10.);
+        assert!(app.hit(180, 600) == Some(Action::Row(5)));
+        assert!(app.hit(640, 600) == Some(Action::Favorite(5)));
+        assert!(app.hit(180, 540).is_none());
+        assert!(app.hit(180, 1500).is_none());
+        app.action(Action::Panel(Panel::Favorites));
+        assert_eq!(app.shelf().scroll.offset(), 0.);
+        app.action(Action::Panel(Panel::Discover));
+        assert!(app.loading.is_none());
+        assert!(app.hit(180, 600) == Some(Action::Row(5)));
+        app.releases.tracks.truncate(2);
+        app.list_frame(Instant::now());
+        assert_eq!(app.shelf().scroll.offset(), 0.);
+    }
+
+    #[test]
+    fn append_keeps_order_position_and_unique_releases() {
+        let mut shelf = Shelf::default();
+        shelf.append(Batch { tracks: rows("ABCDEFGHI"), next_page: 2 });
+        shelf.scroll.set(55.);
+        shelf.append(Batch { tracks: rows("IJK"), next_page: 1 });
+        assert_eq!(shelf.next_page, 1);
+        assert_eq!(shelf.scroll.offset(), 55.);
+        assert_eq!(shelf.tracks.len(), 11);
+        assert_eq!(shelf.tracks[9].title, "J");
     }
 
     #[test]
