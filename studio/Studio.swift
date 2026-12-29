@@ -70,7 +70,24 @@ enum AlbumPlan {
     }
 }
 
+enum TrackRating: String, CaseIterable {
+    case good = "Good", bad = "Bad"
+    var icon: String { self == .good ? "hand.thumbsup" : "hand.thumbsdown" }
+    var color: Color { self == .good ? .mint : .pink }
+}
+
 @MainActor final class Studio: ObservableObject {
+    private let preferences: UserDefaults
+    @Published private var ratings: [String: String]
+    func rating(for file: URL) -> TrackRating? {
+        ratings[file.standardizedFileURL.path].flatMap(TrackRating.init(rawValue:))
+    }
+
+    func toggle(_ rating: TrackRating, for file: URL) {
+        let key = file.standardizedFileURL.path
+        ratings[key] = ratings[key] == rating.rawValue ? nil : rating.rawValue
+        preferences.set(ratings, forKey: "trackRatings")
+    }
     let folder: URL
     let renderer: URL
     @Published var song = Song()
@@ -104,7 +121,11 @@ enum AlbumPlan {
     var started = Date()
 
     init(folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Music/Tune Drift"),
-         renderer: URL = Bundle.main.url(forResource: "render", withExtension: "py")!) {
+         renderer: URL = Bundle.main.url(forResource: "render", withExtension: "py")!,
+         preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        ratings = preferences.dictionary(forKey: "trackRatings") as? [String: String] ?? [:]
+        if let album = preferences.string(forKey: "selectedLibrary") { shelf = album }
         self.folder = folder
         self.renderer = renderer
         refresh()
@@ -390,7 +411,10 @@ struct Desk: View {
                 Picker("Library", selection: $model.shelf) {
                     Text("Singles").tag("")
                     ForEach(model.albums, id: \.self) { Text($0).tag($0) }
-                }.labelsHidden().onChange(of: model.shelf) { _,_ in model.refresh() }
+                }.labelsHidden().onChange(of: model.shelf) { _, album in
+                    UserDefaults.standard.set(album, forKey: "selectedLibrary")
+                    model.refresh()
+                }
                 HStack {
                     label("\(model.selection.count) of \(model.tracks.count) selected")
                     Spacer()
@@ -408,6 +432,11 @@ struct Desk: View {
                                 Image(nsImage: image).resizable().frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 5))
                             } else { Image(systemName: "waveform") }
                             Text(file.deletingPathExtension().lastPathComponent)
+                            if let rating = model.rating(for: file) {
+                                Spacer(minLength: 2)
+                                Image(systemName: rating.icon + ".fill")
+                                    .foregroundStyle(rating.color).accessibilityLabel(rating.rawValue)
+                            }
                         }
                             .lineLimit(2).padding(.vertical, 6).tag(file).onDrag { NSItemProvider(object: file as NSURL) }
                     }.scrollContentBackground(.hidden)
@@ -417,6 +446,18 @@ struct Desk: View {
                     Text(model.selection.count > 1 ? "Preview · " + file.lastPathComponent : file.lastPathComponent).font(.headline).lineLimit(2)
                     if let player = model.player, player.duration > 0 {
                         PreviewScrubber(player: player, seek: model.seek)
+                    }
+                    HStack {
+                        ForEach(TrackRating.allCases, id: \.rawValue) { rating in
+                            let active = model.rating(for: file) == rating
+                            Button { model.toggle(rating, for: file) } label: {
+                                Label(rating.rawValue, systemImage: rating.icon + (active ? ".fill" : ""))
+                                    .frame(maxWidth: .infinity)
+                                    .foregroundStyle(active ? rating.color : Color.primary)
+                            }
+                            .accessibilityValue(active ? "Selected" : "Unselected")
+                            .help(active ? "Clear rating" : "Mark the preview track as " + rating.rawValue)
+                        }
                     }
                     HStack {
                         TimelineView(.periodic(from: .now, by: 0.5)) { _ in

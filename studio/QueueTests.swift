@@ -30,7 +30,10 @@ import AVFoundation
         let mixed = try AlbumPlan.make(base, lines: ["A | Sparse || 1:47 | F# minor", "B || 139 | 205"], dynamic: true)
         precondition(mixed[0].key == "F# minor" && mixed[0].duration == 107)
         precondition(mixed[1].bpm == 139 && mixed[1].duration == 205)
-        let studio = Studio(folder: root, renderer: script)
+        let suite = UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let studio = Studio(folder: root, renderer: script, preferences: prefs)
         let recording = root.appendingPathComponent("silent.wav")
         do {
             let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
@@ -73,6 +76,17 @@ import AVFoundation
             precondition(jobs[1].lyrics == "Second verse" && jobs[0].prompt.hasSuffix(" Warm"))
             studio.selection = Set(studio.tracks)
             precondition(studio.chosen.count == 2)
+            let file = studio.tracks[0]
+            precondition(studio.rating(for: file) == nil)
+            studio.toggle(.good, for: file)
+            let reopened = Studio(folder: root, renderer: script, preferences: prefs)
+            precondition(reopened.rating(for: file) == .good)
+            precondition(reopened.rating(for: studio.tracks[1]) == nil)
+            studio.toggle(.bad, for: file)
+            precondition(studio.rating(for: file) == .bad)
+            studio.toggle(.bad, for: file)
+            precondition(studio.rating(for: file) == nil && studio.chosen.count == 2)
+            studio.toggle(.good, for: file)
         }
         print("Album queue, isolation, track settings, lyrics, validation and selection passed")
     }
