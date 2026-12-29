@@ -11,6 +11,65 @@ struct Song: Codable {
     var seed = Int.random(in: 1...99999999)
 }
 
+enum AlbumPlan {
+    struct Invalid: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    static func seconds(_ value: String) -> Int? {
+        let parts = value.components(separatedBy: ":")
+        if parts.count == 1 { return Int(value) }
+        guard parts.count == 2, let m = Int(parts[0]), (0...5).contains(m),
+              parts[1].count == 2, let s = Int(parts[1]), (0...60).contains(s) else { return nil }
+        return m * 60 + s
+    }
+
+    static func make(_ base: Song, lines: [String], dynamic: Bool) throws -> [Song] {
+        let verses = base.lyrics.components(separatedBy: "\n---\n")
+        if !base.lyrics.isEmpty && (verses.count != lines.count || verses.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })) {
+            throw Invalid("Separate each song’s lyrics with a line containing ---")
+        }
+        guard (1...30).contains(lines.count) else { throw Invalid("Enter 1–30 tracks.") }
+        // A brisk opening, room for a ballad, a sprint, then a longer closing track.
+        let pace = [1.12, 0.91, 1.04, 0.74, 1.25, 0.97, 1.16, 0.84]
+        let span = [0.76, 1.14, 0.94, 1.26, 0.63, 1.04, 0.89, 1.33]
+        return try lines.enumerated().map { i, line in
+            let fields = line.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            func field(_ n: Int) -> String { fields.indices.contains(n) ? fields[n] : "" }
+            func vary(_ value: Int, _ pattern: [Double], _ limits: ClosedRange<Int>) -> Int {
+                guard dynamic && lines.count > 1 else { return value }
+                let slot = i == lines.count - 1 && lines.count > 2 ? 7 : i % 7
+                // The same album seed always previews the same timing.
+                let variation = (base.seed % 997 + (i+1) * 137 + value * 17) % 101
+                let factor = pattern[slot] + Double(variation - 50) / 1000
+                let raw = Int((Double(value) * factor).rounded())
+                return min(limits.upperBound, max(limits.lowerBound, raw))
+            }
+            let bpm = field(2).isEmpty ? vary(base.bpm, pace, 40...220) : Int(field(2))
+            let length = field(3).isEmpty ? vary(base.duration, span, 30...300) : seconds(field(3))
+            guard fields.count <= 5, !field(0).isEmpty, let bpm, (40...220).contains(bpm),
+                  let length, (30...300).contains(length) else {
+                throw Invalid("Check track \(i+1). Enter 40–220 BPM and 0:30–5:00.")
+            }
+            var song = base
+            song.title = String(format: "%02d ", i+1) + field(0)
+            song.prompt += " " + (field(1).isEmpty ? field(0) : field(1))
+            song.bpm = bpm
+            song.duration = length
+            if !field(4).isEmpty {
+                guard field(4).range(of: #"^(?:[A-G]|[ACDFG]#) (major|minor)$"#, options: .regularExpression) != nil else {
+                    throw Invalid("Check the key on track \(i+1). Try E minor.")
+                }
+                song.key = field(4)
+            }
+            song.seed = (base.seed + i) % 2147483648
+            song.lyrics = base.lyrics.isEmpty ? "" : verses[i]
+            return song
+        }
+    }
+}
+
 @MainActor final class Studio: ObservableObject {
     let folder: URL
     let renderer: URL
@@ -20,13 +79,14 @@ struct Song: Codable {
     @Published var albums: [String] = []
     @Published var shelf = "Glass Orchard"
     @Published var albumMode = true
+    @Published var dynamic = true
     @Published var plan = """
-    First Light | Sparse harmonic intro, slowly build | 96
-    Low Tide | Interlocking muted guitars and bass | 110
-    Poolside | Bright syncopated chorus, layered hooks | 126
-    Rip Current | Driving double-time breakdown | 146
-    Night Swim | Dreamy half-time groove | 88
-    Afterglow | Reprise the opening textures, warm finale | 108
+    First Light | Sparse harmonic intro, slowly build
+    Low Tide | Interlocking muted guitars and bass
+    Poolside | Bright syncopated chorus, layered hooks
+    Rip Current | Driving double-time breakdown
+    Night Swim | Dreamy half-time groove
+    Afterglow | Reprise the opening textures, warm finale
     """
     var queue: [Song] = []
     var total = 0
@@ -74,27 +134,9 @@ struct Song: Codable {
                 status = "Choose an album name without slashes and enter 1–30 tracks."
                 return
             }
-            let verses = song.lyrics.components(separatedBy: "\n---\n")
-            if !song.lyrics.isEmpty && (verses.count != lines.count || verses.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })) {
-                status = "Separate each song’s lyrics with a line containing ---"
-                return
-            }
-            queue = []
-            for (i,line) in lines.enumerated() {
-                let parts = line.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-                let tempo = parts.count > 2 ? Int(parts[2]) : song.bpm
-                guard parts.count <= 3, !parts[0].isEmpty, let tempo, (40...220).contains(tempo) else {
-                    status = "Check track \(i+1). Use Title | Direction | BPM (40–220)."
-                    return
-                }
-                var track = song
-                track.title = String(format: "%02d ", i+1) + parts[0]
-                track.prompt += " " + (parts.count > 1 ? parts[1] : parts[0])
-                track.seed = (song.seed + i) % 2147483648
-                track.bpm = tempo
-                track.lyrics = song.lyrics.isEmpty ? "" : verses[i]
-                queue.append(track)
-            }
+            do {
+                queue = try AlbumPlan.make(song, lines: lines, dynamic: dynamic)
+            } catch { status = error.localizedDescription; return }
             var suffix = 1
             destination = folder.appendingPathComponent(name)
             while FileManager.default.fileExists(atPath: destination.path) {
@@ -219,9 +261,24 @@ struct Desk: View {
                 TextEditor(text: $model.song.prompt).font(.body).frame(height: 84).padding(6)
                     .scrollContentBackground(.hidden).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
                 if model.albumMode {
-                    HStack { label("Tracklist · \(model.lines.count)"); Spacer(); Text("Title | Direction | BPM").font(.caption).foregroundStyle(.secondary) }
-                    TextEditor(text: $model.plan).font(.system(size: 12, design: .monospaced)).frame(height: 116)
+                    HStack { label("Tracklist · \(model.lines.count)"); Spacer(); Text("Title | Direction | BPM | m:ss | Key").font(.caption).foregroundStyle(.secondary) }
+                    TextEditor(text: $model.plan).font(.system(size: 12, design: .monospaced)).frame(height: 106)
                         .scrollContentBackground(.hidden).padding(7).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    HStack {
+                        Toggle("Vary tempo and length", isOn: $model.dynamic).toggleStyle(.switch).controlSize(.small)
+                        Spacer()
+                        if let jobs = try? AlbumPlan.make(model.song, lines: model.lines, dynamic: model.dynamic) {
+                            let total = jobs.reduce(0) { $0 + $1.duration }
+                            Text(String(format: "%d:%02d total", total/60, total%60)).monospacedDigit()
+                            Menu("Track times") {
+                                ForEach(jobs, id: \.seed) { job in
+                                    Text(String(format: "%@   %d BPM   %d:%02d   %@", job.title, job.bpm, job.duration/60, job.duration%60, job.key))
+                                }
+                            }.fixedSize()
+                        } else {
+                            Text("Check tracklist or lyrics").foregroundStyle(.orange).font(.caption)
+                        }
+                    }.help("Blank BPM and length fields follow the album arc. Enter explicit values to override them.")
                 }
                 Picker("Arrangement", selection: $vocals) {
                     Text("Instrumental").tag(false)
@@ -234,7 +291,7 @@ struct Desk: View {
                 }
                 HStack(spacing: 18) {
                     VStack(alignment: .leading) {
-                        label("Tempo")
+                        label(model.albumMode ? "Base tempo" : "Tempo")
                         Stepper("\(model.song.bpm) BPM", value: $model.song.bpm, in: 40...220)
                     }
                     VStack(alignment: .leading) {
@@ -256,7 +313,7 @@ struct Desk: View {
                     }
                 }
                 HStack {
-                    label("Length")
+                    label(model.albumMode ? "Base length" : "Length")
                     Slider(value: Binding(get: { Double(model.song.duration) }, set: { model.song.duration = Int($0) }), in: 30...300, step: 5)
                     Text(String(format: "%d:%02d", model.song.duration / 60, model.song.duration % 60)).monospacedDigit()
                 }
@@ -305,7 +362,8 @@ struct Desk: View {
                 } else {
                     List(model.tracks, id: \.self, selection: $model.selection) { file in
                         HStack {
-                            if let image = NSImage(contentsOf: file.deletingPathExtension().appendingPathExtension("jpg")) {
+                            if let image = NSImage(contentsOf: file.deletingPathExtension().appendingPathExtension("jpg"))
+                                ?? NSImage(contentsOf: file.deletingLastPathComponent().appendingPathComponent("cover.jpg")) {
                                 Image(nsImage: image).resizable().frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 5))
                             } else { Image(systemName: "waveform") }
                             Text(file.deletingPathExtension().lastPathComponent)

@@ -6,6 +6,7 @@
 //! Downloads live in Tune Drift's private storage and are listed from disk at launch.
 
 mod stage;
+mod icon;
 mod catalog;
 mod library;
 mod playback;
@@ -657,6 +658,7 @@ fn link_preview(fonts: &Typography, link: &str) -> String {
 
 fn main() {
     fp::refresh();
+    icon::install();
     let Ok(mut screen) = Screen::open() else { return; };
     let Ok(events) = violet::events() else { return; };
     let fonts = Typography::load();

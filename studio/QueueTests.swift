@@ -15,11 +15,25 @@ import Foundation
         assert len(list(out.glob('*.mp3'))) == n-1
         (out / (job['title']+' - '+str(job['seed'])+'.mp3')).touch()
         """.write(to: script, atomically: true, encoding: .utf8)
+        var base = Song()
+        base.seed = 42
+        let arc = try AlbumPlan.make(base, lines: ["A", "B", "C", "D", "E", "F"], dynamic: true)
+        precondition(Set(arc.map(\.bpm)).count >= 4 && Set(arc.map(\.duration)).count >= 4)
+        let same = try AlbumPlan.make(base, lines: ["A", "B", "C", "D", "E", "F"], dynamic: true)
+        precondition(arc.map(\.bpm) == same.map(\.bpm) && arc.map(\.duration) == same.map(\.duration))
+        let fixed = try AlbumPlan.make(base, lines: ["A", "B"], dynamic: false)
+        precondition(fixed.allSatisfy { $0.bpm == 120 && $0.duration == 120 })
+        for bad in ["0:29", "5:01", "2:72", "2400", "4.6", "-10", "3:0"] {
+            precondition((try? AlbumPlan.make(base, lines: ["Bad | Test || " + bad], dynamic: true)) == nil)
+        }
+        let mixed = try AlbumPlan.make(base, lines: ["A | Sparse || 1:47 | F# minor", "B || 139 | 205"], dynamic: true)
+        precondition(mixed[0].key == "F# minor" && mixed[0].duration == 107)
+        precondition(mixed[1].bpm == 139 && mixed[1].duration == 205)
         let studio = Studio(folder: root, renderer: script)
         studio.plan = "First | Warm | 25"
         studio.generate()
         precondition(!studio.running && studio.status.contains("Check track"))
-        studio.plan = "Intro | Warm | 95\nFinale | Fast | 155"
+        studio.plan = "Intro | Warm | 95 | 1:48\nFinale | Fast | 155 | 3:10"
         studio.song.seed = 72
         studio.song.lyrics = "First verse\n---\nSecond verse"
         for album in ["Deep End", "Deep End (2)"] {
@@ -29,6 +43,7 @@ import Foundation
             let data = try Data(contentsOf: studio.base.appendingPathComponent("album.json"))
             let jobs = try JSONDecoder().decode([Song].self, from: data)
             precondition(jobs[1].seed == jobs[0].seed+1 && jobs[1].bpm == 155 && jobs[0].bpm == 95)
+            precondition(jobs[0].duration == 108 && jobs[1].duration == 190)
             precondition(jobs[1].lyrics == "Second verse" && jobs[0].prompt.hasSuffix(" Warm"))
             studio.selection = Set(studio.tracks)
             precondition(studio.chosen.count == 2)

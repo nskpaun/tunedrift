@@ -31,7 +31,19 @@ Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` i
 
 ## Albums in Studio
 
-Album mode starts with an editable six-track example. Enter the album title, shared sound, key and length, then add one line per song in the form `Title | Arrangement notes | BPM`. You can leave off the tempo or both optional fields. For English vocals, separate each song's lyrics with a line containing just `---`.
+Album mode starts with an editable six-track example. Enter the album title, shared sound, key, base tempo and base length. **Vary tempo and length** is on by default. Studio plans faster and slower songs of different lengths. **Track times** previews the plan before rendering. The same seed and settings reproduce the same timing.
+
+Use one line per song. Only the title is required. The full format is `Title | Arrangement notes | BPM | m:ss | Key`.
+
+```text
+Rattle | Short punk opener | 170 | 1:43 | E minor
+Static | Blues shuffle
+Porch Light | Slow build | 78 | 3:40 | G major
+Curtain Call | Full band ending | | 245
+```
+
+Specified fields override the variation. Lengths accept seconds or minutes and seconds, from 30 to 300 seconds. Tempos range from 40 to 220 BPM. Disable variation for tracks to inherit the base values. Timing and tempo are model targets. Use `cover.jpg` in the album folder for a shared cover.
+ For English vocals, separate each song's lyrics with a line containing just `---`.
 
 **Generate album** saves the track plan to `album.json` and renders up to 30 songs sequentially, with distinct seeds. Reusing a title creates a new folder. Stopping or encountering an error leaves completed tracks intact. Use **Single** to make one song. The Recordings menu switches between albums and Singles. Command-click individual songs or use **Select all** before opening Audius. Finder selects just the MP3s, leaving the adjacent artwork available to add manually.
 
@@ -45,3 +57,5 @@ To test the queue without loading model weights, run these commands in `studio/`
 xcrun swiftc -D STUDIO_TEST -parse-as-library Studio.swift QueueTests.swift -o build/queue-tests
 build/queue-tests
 ```
+
+Tune Drift uses one available Violet custom icon slot for its record and wave on first launch. It leaves existing custom icons alone and respects later changes made in Pixels.

@@ -8,5 +8,6 @@
   "src/playback.rs",
   "src/stage.rs",
   "src/profile.jpg",
-  "src/swim.jpg"
+  "src/swim.jpg",
+  "src/icon.rs"
 ]
