@@ -9,6 +9,7 @@ Look for **tunedrift** by **nskpaun** in the Violet App Store on an AArch64 phon
 ## Playback and favorites
 
 - Tap a title to play the list in order. Tune Drift advances across pages and repeats the list when it reaches the end. A single track repeats. Pause stops automatic playback until you resume.
+- **Up next** shows the song that both automatic playback and **Next** will play. Opening a list that shows the current song follows its order. Browsing a different category without that song keeps your queue. Loading a fresh batch in the playing category starts at the first result if the current song is absent.
 - Tap a heart to add or remove a favorite without interrupting playback. Open **Favorites** to play those tracks together. Online favorites still need a connection. Use **Save for offline** to download a copy.
 - In **Discover**, tap **Categories** for Mix, Ambient, Beats, AI search, Piano, Jazz, Guitar, Electronic, Classical, Hip hop, Rock, and Cinematic. These are search terms. Results depend on available CC0 recordings.
 - The player skips unavailable recordings and stops if an entire list fails. Listening to online tracks uses data, including on repeats.

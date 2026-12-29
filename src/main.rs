@@ -69,18 +69,24 @@ struct App {
     loading: Option<Receiver<Result<Batch, CatalogError>>>,
     retry_after: Option<Instant>,
     note: Option<&'static str>,
-    queue: Vec<Track>,
-    playing: usize,
+    queue_mode: usize,
+    current: Option<Track>,
+    successor: Option<Source>,
+    skipped: Option<String>,
     player: Option<Playback>,
     elapsed_seconds: u64,
 }
 
 impl App {
     fn shelf(&self) -> &Shelf {
-        match self.panel {
+        self.list(self.panel, self.mode)
+    }
+
+    fn list(&self, panel: Panel, mode: usize) -> &Shelf {
+        match panel {
             Panel::Library => &self.local,
             Panel::Favorites => &self.favorites,
-            Panel::Discover => &self.shelves[self.mode],
+            Panel::Discover => &self.shelves[mode],
         }
     }
 
@@ -105,20 +111,24 @@ impl App {
             return;
         }
         self.favorite_error = None;
+        self.replace_favorites(tracks);
+    }
+
+    fn replace_favorites(&mut self, tracks: Vec<Track>) {
+        // Keep the following song even if the playing row is removed.
+        if self.queue_panel == Panel::Favorites {
+            let old = &self.favorites.tracks;
+            self.successor = self.next_index().and_then(|next| {
+                old[next..].iter().chain(&old[..next])
+                    .find(|t| tracks.iter().any(|other| other.source == t.source))
+                    .map(|t| t.source.clone())
+            });
+        }
         self.favorites.tracks = tracks;
         if self.favorites.offset >= self.favorites.tracks.len() {
             self.favorites.offset = self.favorites.offset.saturating_sub(PAGE_SIZE);
         }
-        if self.queue_panel == Panel::Favorites {
-            if let Some(current) = self.track().cloned() {
-                let pos = self.favorites.tracks.iter().position(|t| t.source == current.source);
-                self.queue = self.favorites.tracks.clone();
-                self.playing = pos.unwrap_or_else(|| {
-                    self.queue.insert(0, current);
-                    0
-                });
-            }
-        }
+        if self.panel == Panel::Favorites { self.follow_visible_track(); }
     }
 
     fn refresh_library(&mut self) {
@@ -127,6 +137,7 @@ impl App {
                 self.library_error = false;
                 if self.local.offset >= tracks.len() { self.local.offset = 0; }
                 self.local.tracks = tracks;
+                if self.panel == Panel::Library { self.follow_visible_track(); }
             }
             Err(error) => {
                 self.library_error = true;
@@ -191,7 +202,10 @@ impl App {
                 match batch {
                     Ok(batch) => {
                         self.note = batch.tracks.is_empty().then_some("No CC0 tracks in this batch. Try another.");
-                        self.shelves[self.mode] = Shelf { tracks: batch.tracks, next_page: batch.next_page, ..Shelf::default() };
+                        if !batch.tracks.is_empty() {
+                            self.shelves[self.mode] = Shelf { tracks: batch.tracks, next_page: batch.next_page, ..Shelf::default() };
+                            self.follow_visible_track();
+                        }
                     }
                     Err(CatalogError::Permission) => self.note = Some("Allow internet access in VioletOS to discover music."),
                     Err(CatalogError::Offline) => self.note = Some("Couldn’t connect. Check Wi-Fi and try again."),
@@ -237,38 +251,86 @@ impl App {
             }
             if changed {
                 let state = player.state;
-                if let Some(next) = advance(state, self.playing, self.queue.len(), &mut self.failures) {
-                    self.play_next(next);
-                }
+                self.finish(state);
             }
         }
         dirty
     }
 
-    fn track(&self) -> Option<&Track> { self.queue.get(self.playing) }
+    fn track(&self) -> Option<&Track> { self.current.as_ref() }
 
-    // An unliked track may finish, but should never come around again.
-    fn play_next(&mut self, next: usize) {
-        if self.queue_panel == Panel::Favorites && self.track().is_some_and(|t| !self.is_favorite(t)) {
-            if self.favorites.tracks.is_empty() { return; }
-            self.queue = self.favorites.tracks.clone();
-            self.play(0);
-        } else {
-            self.play(next);
+    fn queue(&self) -> &[Track] {
+        &self.list(self.queue_panel, self.queue_mode).tracks
+    }
+
+    fn select_list(&mut self) {
+        self.queue_panel = self.panel;
+        self.queue_mode = self.mode;
+        self.successor = None;
+        self.failures = 0;
+        self.skipped = None;
+    }
+
+    fn follow_visible_track(&mut self) {
+        if let Some(current) = self.track() {
+            let shelf = self.shelf();
+            if shelf.tracks.iter().skip(shelf.offset).take(PAGE_SIZE).any(|t| t.source == current.source) {
+                self.select_list();
+            }
         }
     }
 
+    // Resolve at transition time. A download, a new Discover batch, or a heart
+    // edit can change the rows while the decoder is playing the current song.
+    fn next_index(&self) -> Option<usize> {
+        let current = self.track()?;
+        let tracks = self.queue();
+        if tracks.is_empty() { return None; }
+        if let Some(index) = tracks.iter().position(|t| t.source == current.source) {
+            return Some((index + 1) % tracks.len());
+        }
+        Some(tracks.iter().position(|t| Some(&t.source) == self.successor.as_ref()).unwrap_or(0))
+    }
+
+    fn upcoming(&self) -> Option<&Track> {
+        let next = &self.queue()[self.next_index()?];
+        (next.source != self.track()?.source).then_some(next)
+    }
+
+    fn finish(&mut self, state: State) {
+        let Some(index) = self.next_index() else { return; };
+        match state {
+            State::Ended => {
+                self.failures = 0;
+                self.skipped = None;
+            }
+            State::Failed => {
+                self.failures += 1;
+                if self.failures >= self.queue().len() { return; }
+                self.skipped = self.track().map(|t| t.title.clone());
+            }
+            _ => return,
+        }
+        self.play(index);
+    }
+
     fn play(&mut self, index: usize) {
+        self.current = Some(self.queue()[index].clone());
+        self.successor = None;
+        let offset = index / PAGE_SIZE * PAGE_SIZE;
+        match self.queue_panel {
+            Panel::Discover => self.shelves[self.queue_mode].offset = offset,
+            Panel::Library => self.local.offset = offset,
+            Panel::Favorites => self.favorites.offset = offset,
+        }
+        self.restart();
+    }
+
+    fn restart(&mut self) {
         self.player = None;
         self.confirm_remove = false;
         self.remove_failed = false;
         self.elapsed_seconds = 0;
-        self.playing = index;
-        if self.queue_panel == self.panel && self.shelf().tracks.get(index).is_some_and(|t| self.track().is_some_and(|c| c.source == t.source)) {
-            let offset = index / PAGE_SIZE * PAGE_SIZE;
-            if self.panel == Panel::Discover { self.shelves[self.mode].offset = offset; }
-            else { self.saved().offset = offset; }
-        }
         self.player = self.track().cloned().map(Playback::start);
     }
 
@@ -315,12 +377,10 @@ impl App {
             }
             Action::Discover => self.discover(self.shelf().next_page.max(1)),
             Action::Row(index) if index < self.shelf().tracks.len() => {
-                if self.queue_panel == self.panel && self.track().is_some_and(|track| track.source == self.shelf().tracks[index].source) {
+                self.select_list();
+                if self.track().is_some_and(|track| track.source == self.shelf().tracks[index].source) {
                     self.action(Action::Toggle);
                 } else {
-                    self.queue_panel = self.panel;
-                    self.failures = 0;
-                    self.queue = self.shelf().tracks.clone();
                     self.play(index);
                 }
             }
@@ -337,7 +397,7 @@ impl App {
                     Ok(()) => {
                         if let Some(track) = self.track().cloned().filter(|t| self.is_favorite(t)) { self.favorite(track); }
                         self.player = None;
-                        self.queue.clear();
+                        self.current = None;
                         self.detail = Detail::None;
                         self.refresh_library();
                     }
@@ -351,18 +411,22 @@ impl App {
             Action::More if self.panel != Panel::Discover => self.saved().offset += PAGE_SIZE,
             Action::More if self.shelf().offset + PAGE_SIZE < self.shelf().tracks.len() => self.shelves[self.mode].offset += PAGE_SIZE,
             Action::More => self.discover(self.shelf().next_page.max(1)),
-            Action::Next if self.queue.len() > 1 => {
+            Action::Next if self.upcoming().is_some() => {
                 self.detail = Detail::None;
                 self.failures = 0;
-                self.play_next((self.playing + 1) % self.queue.len());
+                self.skipped = None;
+                if let Some(index) = self.next_index() { self.play(index); }
             }
             Action::Toggle => match self.player.as_mut() {
                 Some(player) if matches!(player.state, State::Playing | State::Paused) => player.toggle(),
                 Some(player) if player.state == State::Loading => self.player = None,
-                _ if self.playing < self.queue.len() => { self.failures = 0; self.play(self.playing); }
+                _ if self.current.is_some() => { self.failures = 0; self.skipped = None; self.restart(); }
                 _ => {}
             },
             _ => {}
+        }
+        if matches!(action, Action::Panel(_) | Action::Mode(_) | Action::More | Action::Previous) {
+            self.follow_visible_track();
         }
     }
 
@@ -385,7 +449,7 @@ impl App {
         if self.track().is_some() {
             if (680.0..743.0).contains(&y) && (12.0..348.0).contains(&x) {
                 return if x < 230.0 { Some(Action::Toggle) }
-                    else if x >= 234.0 && self.queue.len() > 1 { Some(Action::Next) }
+                    else if x >= 234.0 && self.upcoming().is_some() { Some(Action::Next) }
                     else { None };
             }
             if self.detail == Detail::None && (602.0..668.0).contains(&y) && (8.0..352.0).contains(&x) {
@@ -440,19 +504,6 @@ impl App {
         }
         None
     }
-}
-
-fn advance(state: State, index: usize, len: usize, failures: &mut usize) -> Option<usize> {
-    if len == 0 { return None; }
-    match state {
-        State::Ended => *failures = 0,
-        State::Failed => {
-            *failures += 1;
-            if *failures >= len { return None; }
-        }
-        _ => return None,
-    }
-    Some((index + 1) % len)
 }
 
 fn category_rect(index: usize) -> [f32; 4] {
@@ -605,7 +656,14 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
             if app.detail == Detail::Recording { 0.0 } else { 35.0 }, if pressed(Action::Details) { 1.0 } else { 0.0 });
         if app.detail == Detail::None { fp::icon(canvas, "chevron-right", 316.0, 626.0, 15.0, st::INK); }
         key(canvas, fonts, [12.0, 680.0, 218.0, st::KEY_H], button, true, pressed(Action::Toggle));
-        if app.queue.len() > 1 {
+        if let Some(next) = app.upcoming() {
+            if app.favorite_error.is_none() && app.detail == Detail::None {
+                let line = match &app.skipped {
+                    Some(title) => format!("Unavailable · Skipped {title}"),
+                    None => format!("Up next · {}", next.title),
+                };
+                st::words(canvas, fonts, &line, 20., 749., 320., st::INK);
+            }
             key(canvas, fonts, [234.0, 680.0, 114.0, st::KEY_H], "Next", false, pressed(Action::Next));
         }
     }
@@ -727,15 +785,66 @@ mod tests {
 
     #[test]
     fn playback_cycles_without_spinning_on_bad_files() {
-        let mut failures = 0;
-        assert_eq!(advance(State::Ended, 3, 6, &mut failures), Some(4));
-        assert_eq!(advance(State::Ended, 5, 6, &mut failures), Some(0));
-        assert_eq!(advance(State::Ended, 0, 1, &mut failures), Some(0));
-        assert_eq!(advance(State::Paused, 0, 2, &mut failures), None);
-        assert_eq!(advance(State::Failed, 0, 2, &mut failures), Some(1));
-        assert_eq!(advance(State::Failed, 1, 2, &mut failures), None);
-        assert_eq!(advance(State::Ended, 1, 2, &mut failures), Some(0));
-        assert_eq!(failures, 0);
+        let mut app = App::default();
+        app.local.tracks = rows("ABCDEF");
+        app.action(Action::Row(3));
+        app.finish(State::Ended);
+        assert_eq!(title(&app), "E");
+        assert_eq!(app.local.offset, 4);
+        app.action(Action::Next);
+        assert_eq!(title(&app), "F");
+        app.finish(State::Ended);
+        assert_eq!(title(&app), "A");
+        app.finish(State::Paused);
+        assert_eq!(title(&app), "A");
+        for _ in 0..6 { app.finish(State::Failed); }
+        assert_eq!(title(&app), "F");
+        assert_eq!(app.failures, 6);
+        app.local.tracks = rows("F");
+        app.finish(State::Ended);
+        assert_eq!(title(&app), "F");
+        assert_eq!(app.failures, 0);
+    }
+
+    fn rows(names: &str) -> Vec<Track> {
+        names.chars().map(|name| Track {
+            title: name.to_string(), creator: String::new(), duration: 100,
+            source: Source::Local(format!("/nonexistent/{name}.wav").into()),
+        }).collect()
+    }
+
+    fn title(app: &App) -> &str { &app.track().unwrap().title }
+
+    #[test]
+    fn follow_visible_order_after_switch_or_replacement() {
+        let mut app = App { panel: Panel::Discover, ..App::default() };
+        app.shelves[0].tracks = rows("ABC");
+        app.shelves[1].tracks = rows("DBE");
+        app.action(Action::Row(1));
+        app.action(Action::Mode(1));
+        assert_eq!(app.upcoming().unwrap().title, "E");
+        app.action(Action::Next);
+        assert_eq!(title(&app), "E");
+        app.shelves[1].tracks = rows("FGH");
+        app.finish(State::Ended);
+        assert_eq!(title(&app), "F");
+        app.favorites.tracks = rows("IFJ");
+        app.action(Action::Panel(Panel::Favorites));
+        app.finish(State::Ended);
+        assert_eq!(title(&app), "J");
+    }
+
+    #[test]
+    fn removing_current_keeps_its_successor() {
+        let mut app = App { panel: Panel::Favorites, ..App::default() };
+        app.replace_favorites(rows("ABCD"));
+        app.action(Action::Row(1));
+        app.replace_favorites(rows("ACD"));
+        app.replace_favorites(rows("XACD"));
+        app.finish(State::Ended);
+        assert_eq!(title(&app), "C");
+        app.action(Action::Next);
+        assert_eq!(title(&app), "D");
     }
 
     #[test]
@@ -743,18 +852,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tunedrift-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let mut app = App::default();
-        // Two short silent 8 kHz mono WAVs. Exercise actual decoder, worker and event handling.
+        // Three short silent 8 kHz mono WAVs. Exercise actual decoder, worker and event handling.
         let mut wav = b"RIFF\x64\x06\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x40\x06\0\0".to_vec();
         wav.resize(1644, 0);
-        for name in ["first", "second"] {
+        for name in ["first", "second", "third"] {
             let path = dir.join(format!("{name}.wav"));
             std::fs::write(&path, &wav).unwrap();
             app.local.tracks.push(Track { title: name.into(), creator: String::new(), duration: 100, source: Source::Local(path) });
         }
         app.action(Action::Row(0));
-        for index in [1, 0] {
+        // Reorder while the first worker is active. The old snapshot played
+        // second here, even when the list on screen put third directly below first.
+        app.local.tracks.swap(1, 2);
+        for expected in ["third", "second", "first"] {
+            assert_eq!(app.upcoming().unwrap().title, expected);
             let start = Instant::now();
-            while app.playing != index {
+            while title(&app) != expected {
                 app.update();
                 assert!(start.elapsed() < Duration::from_secs(4));
                 thread::sleep(Duration::from_millis(5));
