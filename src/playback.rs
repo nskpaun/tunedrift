@@ -159,14 +159,20 @@ pub fn validate_download(path: &Path) -> Result<&'static str, Error> {
 fn play(source: &Source, control: &Control, send: &mpsc::Sender<Update>) -> Result<(), Error> {
     let Recording { mut format, mut decoder, id, .. } = match source {
         Source::Local(path) => Recording::open(Box::new(File::open(path)?), path.extension().and_then(|ext| ext.to_str()))?,
-        Source::Freesound { url, .. } => {
+        Source::Freesound { .. } | Source::Audius { .. } => {
+            let url = match source {
+                Source::Audius { id } if catalog::valid_id(id) => catalog::stream_url(id),
+                Source::Freesound { url, .. } => url.clone(),
+                _ => return Err(io::Error::other("invalid source").into()),
+            };
             catalog::allow_network().map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "internet permission"))?;
             if control.stop.load(Relaxed) { return Ok(()); }
-            let (status, length, reader) = violet::http::get_stream(url, &[("User-Agent", AGENT)])?;
-            if status != 200 || length.is_some_and(|value| value == 0 || value >= MAX_BYTES) {
+            let (status, length, reader) = violet::http::get_stream_follow(&url, &[("User-Agent", AGENT)], &[], 5)?;
+            let limit = if matches!(source, Source::Audius { .. }) { 64 << 20 } else { MAX_BYTES };
+            if !matches!(status, 200 | 206) || length.is_some_and(|value| value == 0 || value >= limit) {
                 return Err(io::Error::other("recording unavailable").into());
             }
-            let source = LimitedStream { reader: Mutex::new(reader), remaining: MAX_BYTES, length };
+            let source = LimitedStream { reader: Mutex::new(reader), remaining: limit, length };
             Recording::open(Box::new(source), Some("mp3"))?
         }
     };

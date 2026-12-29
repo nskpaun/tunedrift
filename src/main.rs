@@ -1,7 +1,7 @@
 //! Tune Drift keeps downloaded songs ready to play when the owner is offline.
 //! The Library leads with locally saved tracks, with playback controls within reach.
 //! Like a downloaded-albums view or a file player's audio list, its rows play directly.
-//! Discover keeps CC0 recordings from Openverse and offers a save action on the credits screen.
+//! Discover lists public releases from the Swim Club Audius profile.
 //! Download link accepts a direct URL the owner has permission to save and validates the audio.
 //! Downloads live in Tune Drift's private storage and are listed from disk at launch.
 
@@ -9,7 +9,7 @@ mod catalog;
 mod library;
 mod playback;
 
-use catalog::{Batch, CatalogError, Source, Track, MODES};
+use catalog::{Batch, CatalogError, Source, Track};
 use playback::{Playback, State};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -31,11 +31,11 @@ const MAX_LINK: usize = 4096;
 enum Panel { #[default] Library, Favorites, Discover }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Detail { #[default] None, Recording, Link, Categories }
+enum Detail { #[default] None, Recording, Link }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Panel(Panel), Categories, Favorite(usize), LikeCurrent, Mode(usize), Discover, Row(usize), Details, Back, Toggle,
+    Panel(Panel), Favorite(usize), LikeCurrent, Discover, Row(usize), Details, Back, Toggle,
     Next, More, Previous, Link, SubmitLink, SaveRecording, RemoveRecording,
 }
 
@@ -44,7 +44,6 @@ struct Shelf {
     tracks: Vec<Track>,
     next_page: u32,
     offset: usize,
-    starter: bool,
 }
 
 #[derive(Default)]
@@ -64,12 +63,10 @@ struct App {
     library_error: bool,
     confirm_remove: bool,
     remove_failed: bool,
-    mode: usize,
-    shelves: [Shelf; MODES.len()],
+    releases: Shelf,
     loading: Option<Receiver<Result<Batch, CatalogError>>>,
     retry_after: Option<Instant>,
     note: Option<&'static str>,
-    queue_mode: usize,
     current: Option<Track>,
     successor: Option<Source>,
     skipped: Option<String>,
@@ -79,14 +76,14 @@ struct App {
 
 impl App {
     fn shelf(&self) -> &Shelf {
-        self.list(self.panel, self.mode)
+        self.list(self.panel)
     }
 
-    fn list(&self, panel: Panel, mode: usize) -> &Shelf {
+    fn list(&self, panel: Panel) -> &Shelf {
         match panel {
             Panel::Library => &self.local,
             Panel::Favorites => &self.favorites,
-            Panel::Discover => &self.shelves[mode],
+            Panel::Discover => &self.releases,
         }
     }
 
@@ -165,26 +162,17 @@ impl App {
         }
     }
 
-    fn keep_discovery_available(&mut self, message: &'static str) {
-        if self.shelves[self.mode].tracks.is_empty() {
-            let tracks = catalog::starter(self.mode);
-            self.shelves[self.mode] = Shelf { starter: !tracks.is_empty(), tracks, ..Shelf::default() };
-        }
-        self.note = Some(message);
-    }
-
     fn discover(&mut self, page: u32) {
         if self.loading.is_some() { return; }
         if self.retry_after.is_some_and(|until| Instant::now() < until) {
-            self.keep_discovery_available("Openverse is temporarily limiting searches.");
+            self.note = Some("Audius is busy. Try again shortly.");
             return;
         }
         let (send, result) = mpsc::channel();
-        let mode = self.mode;
         self.loading = Some(result);
         self.note = None;
         thread::spawn(move || {
-            let _ = send.send(catalog::discover(mode, page, catalog::seed()));
+            let _ = send.send(catalog::discover(page));
         });
     }
 
@@ -201,19 +189,17 @@ impl App {
                 dirty = true;
                 match batch {
                     Ok(batch) => {
-                        self.note = batch.tracks.is_empty().then_some("No CC0 tracks in this batch. Try another.");
-                        if !batch.tracks.is_empty() {
-                            self.shelves[self.mode] = Shelf { tracks: batch.tracks, next_page: batch.next_page, ..Shelf::default() };
-                            self.follow_visible_track();
-                        }
+                        self.note = batch.tracks.is_empty().then_some("No public releases on this page.");
+                        self.releases = Shelf { tracks: batch.tracks, next_page: batch.next_page, ..Shelf::default() };
+                        if self.panel == Panel::Discover { self.follow_visible_track(); }
                     }
                     Err(CatalogError::Permission) => self.note = Some("Allow internet access in VioletOS to discover music."),
                     Err(CatalogError::Offline) => self.note = Some("Couldn’t connect. Check Wi-Fi and try again."),
                     Err(CatalogError::Busy(retry)) => {
                         self.retry_after = Some(Instant::now() + retry);
-                        self.keep_discovery_available("Openverse is temporarily limiting searches.");
+                        self.note = Some("Audius is busy. Try again shortly.");
                     }
-                    Err(CatalogError::Unavailable) => self.keep_discovery_available("Openverse is temporarily unavailable."),
+                    Err(CatalogError::Unavailable) => self.note = Some("Audius is temporarily unavailable."),
                 }
             }
         }
@@ -260,12 +246,11 @@ impl App {
     fn track(&self) -> Option<&Track> { self.current.as_ref() }
 
     fn queue(&self) -> &[Track] {
-        &self.list(self.queue_panel, self.queue_mode).tracks
+        &self.list(self.queue_panel).tracks
     }
 
     fn select_list(&mut self) {
         self.queue_panel = self.panel;
-        self.queue_mode = self.mode;
         self.successor = None;
         self.failures = 0;
         self.skipped = None;
@@ -319,7 +304,7 @@ impl App {
         self.successor = None;
         let offset = index / PAGE_SIZE * PAGE_SIZE;
         match self.queue_panel {
-            Panel::Discover => self.shelves[self.queue_mode].offset = offset,
+            Panel::Discover => self.releases.offset = offset,
             Panel::Library => self.local.offset = offset,
             Panel::Favorites => self.favorites.offset = offset,
         }
@@ -336,7 +321,6 @@ impl App {
 
     fn action(&mut self, action: Action) {
         match action {
-            Action::Categories => self.detail = Detail::Categories,
             Action::Favorite(index) => {
                 if let Some(t) = self.shelf().tracks.get(index).cloned() { self.favorite(t); }
             }
@@ -345,6 +329,7 @@ impl App {
             }
             Action::Panel(panel) => {
                 self.panel = panel;
+                if panel == Panel::Discover { self.discover(1); }
                 if panel == Panel::Library { self.refresh_library(); }
             }
             Action::Link => {
@@ -369,13 +354,7 @@ impl App {
                     }
                 }
             }
-            Action::Mode(mode) if self.loading.is_none() => {
-                self.detail = Detail::None;
-                self.mode = mode;
-                self.note = None;
-                if self.shelf().tracks.is_empty() { self.discover(self.shelf().next_page.max(1)); }
-            }
-            Action::Discover => self.discover(self.shelf().next_page.max(1)),
+            Action::Discover => self.discover(1),
             Action::Row(index) if index < self.shelf().tracks.len() => {
                 self.select_list();
                 if self.track().is_some_and(|track| track.source == self.shelf().tracks[index].source) {
@@ -409,7 +388,7 @@ impl App {
             }
             Action::Previous => self.saved().offset = self.shelf().offset.saturating_sub(PAGE_SIZE),
             Action::More if self.panel != Panel::Discover => self.saved().offset += PAGE_SIZE,
-            Action::More if self.shelf().offset + PAGE_SIZE < self.shelf().tracks.len() => self.shelves[self.mode].offset += PAGE_SIZE,
+            Action::More if self.shelf().offset + PAGE_SIZE < self.shelf().tracks.len() => self.releases.offset += PAGE_SIZE,
             Action::More => self.discover(self.shelf().next_page.max(1)),
             Action::Next if self.upcoming().is_some() => {
                 self.detail = Detail::None;
@@ -425,7 +404,7 @@ impl App {
             },
             _ => {}
         }
-        if matches!(action, Action::Panel(_) | Action::Mode(_) | Action::More | Action::Previous) {
+        if matches!(action, Action::Panel(_) | Action::More | Action::Previous) {
             self.follow_visible_track();
         }
     }
@@ -435,12 +414,6 @@ impl App {
         let y = pos_y as f32 / fp::SCALE;
         if self.detail != Detail::None && (8.0..72.0).contains(&x) && (30.0..90.0).contains(&y) {
             return Some(Action::Back);
-        }
-        if self.detail == Detail::Categories {
-            return (0..MODES.len()).find(|&i| {
-                let [left, top, w, h] = category_rect(i);
-                (left..left+w).contains(&x) && (top..top+h).contains(&y)
-            }).map(Action::Mode);
         }
         if self.detail == Detail::Link {
             return (self.download.is_none() && (12.0..348.0).contains(&x) && (324.0..387.0).contains(&y))
@@ -474,7 +447,7 @@ impl App {
         if (174.0..237.0).contains(&y) && (12.0..348.0).contains(&x) {
             return match self.panel {
                 Panel::Library => Some(Action::Link),
-                Panel::Discover if self.loading.is_none() => Some(Action::Categories),
+                Panel::Discover if self.loading.is_none() => Some(Action::Discover),
                 _ => None,
             };
         }
@@ -483,7 +456,7 @@ impl App {
         if self.panel == Panel::Discover && shelf.tracks.is_empty()
             && (414.0..477.0).contains(&y) && (16.0..344.0).contains(&x)
         {
-            return Some(Action::Discover);
+            return Some(Action::More);
         }
         if (8.0..352.0).contains(&x) {
             let stride = ROW_HEIGHT + st::gap();
@@ -506,10 +479,6 @@ impl App {
     }
 }
 
-fn category_rect(index: usize) -> [f32; 4] {
-    [12.0 + 172.0 * (index % 2) as f32, 115.0 + 92.0 * (index / 2) as f32, 164.0, 78.0]
-}
-
 fn key(canvas: &mut Canvas, fonts: &Typography, rect: [f32; 4], label: &str, dark: bool, held: bool) {
     let [x, y, width, height] = rect;
     st::key(canvas, fonts, x, y, width, height, label, dark, if held { 1.0 } else { 0.0 }, 0.0, |_, _, _, _, _| {});
@@ -523,7 +492,6 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
         Detail::None => TITLE,
         Detail::Recording => "Recording",
         Detail::Link => "Download link",
-        Detail::Categories => "Categories",
     };
     st::name(canvas, fonts, title, st::NAME_TOP);
     let pressed = |action| held == Some(action);
@@ -531,13 +499,6 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
         let bg = if pressed(Action::Back) { st::PRESSED } else { st::TILE };
         canvas.round_rect(st::rect(12.0, 38.0, 44.0, 44.0), st::KEY_RADIUS * fp::SCALE, bg);
         fp::icon(canvas, "chevron-left", 26.0, 52.0, 16.0, st::INK);
-    }
-    if app.detail == Detail::Categories {
-        for (i, name) in MODES.iter().enumerate() {
-            key(canvas, fonts, category_rect(i), name, i == app.mode, pressed(Action::Mode(i)));
-        }
-        fp::home_indicator(canvas);
-        return;
     }
     if app.detail == Detail::Link {
         st::row(canvas, fonts, 126.0, 86.0, "Direct MP3 or WAV link", &link_preview(fonts, &app.link), st::TILE_INK, 0.0, 0.0);
@@ -563,6 +524,8 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
                     key(canvas, fonts, [12.0, 454.0, 336.0, 63.0], "Save for offline", false, pressed(Action::SaveRecording));
                 }
                 download_status(canvas, fonts, app, 530.0);
+            } else if let Source::Audius { .. } = &track.source {
+                st::row(canvas, fonts, 244.0, 86.0, "Streaming on Audius", "audius.co/swimclub", st::TILE_INK, 0.0, 0.0);
             } else {
                 let word = if app.confirm_remove { "Confirm remove download" } else { "Remove download" };
                 key(canvas, fonts, [12.0, 454.0, 336.0, 63.0], word, false, pressed(Action::RemoveRecording));
@@ -597,26 +560,23 @@ fn draw(canvas: &mut Canvas, fonts: &Typography, key_fonts: &Fonts, app: &App, h
                 key(canvas, fonts, [184.0, MORE_TOP, 164.0, 52.0], "Next page", false, pressed(Action::More));
             }
         } else {
-            key(canvas, fonts, [12., 174., 336., 63.], &format!("Categories · {}", MODES[app.mode]), false, pressed(Action::Categories));
-            let caption = if shelf.starter && app.note.is_some() { "Starter picks · Live search paused" }
-                else if shelf.starter { "Starter picks · Freesound" }
-                else if app.mode == 3 { "AI search · Matches may vary" }
-                else { "Freesound via Openverse" };
-            let caption = app.note.filter(|_| !shelf.starter && !shelf.tracks.is_empty()).unwrap_or(caption);
+            key(canvas, fonts, [12., 174., 336., 63.], "Refresh · @swimclub", false, pressed(Action::Discover));
+            let caption = if shelf.tracks.is_empty() { "Swim Club on Audius" }
+                else { app.note.unwrap_or("Swim Club on Audius") };
             st::words(canvas, fonts, caption, st::EDGE + st::IN, 246.0, 306.0, st::TILE_INK);
             if shelf.tracks.is_empty() {
                 let line = if app.loading.is_some() { "Looking for music…" } else { "Discover new music" };
-                st::row(canvas, fonts, ROW_TOP, 86.0, line, "CC0 recordings · No account needed", st::TILE_INK, 0.0, 0.0);
+                st::row(canvas, fonts, ROW_TOP, 86.0, line, "Public releases · No login needed", st::TILE_INK, 0.0, 0.0);
                 if app.loading.is_none() {
-                    key(canvas, fonts, [16.0, 414.0, 328.0, 63.0], "Discover music", app.track().is_none(), pressed(Action::Discover));
+                    key(canvas, fonts, [16.0, 414.0, 328.0, 63.0], if shelf.next_page > 1 { "More releases" } else { "Check for releases" }, app.track().is_none(), pressed(Action::Discover));
                 }
                 if let Some(note) = app.note {
                     st::words(canvas, fonts, note, st::EDGE + st::IN, 496.0, 306.0, st::TILE_INK);
                 }
             } else {
-                let label = if app.loading.is_some() { "Finding more…" }
-                    else if shelf.starter && shelf.offset + PAGE_SIZE >= shelf.tracks.len() { "Try live search" }
-                    else { "More discoveries" };
+                let label = if app.loading.is_some() { "Loading…" }
+                    else if shelf.offset + PAGE_SIZE < shelf.tracks.len() || shelf.next_page > 1 { "More releases" }
+                    else { "Back to latest" };
                 key(canvas, fonts, [12.0, MORE_TOP, 336.0, 52.0], label, false, pressed(Action::More));
             }
         }
@@ -818,14 +778,14 @@ mod tests {
     #[test]
     fn follow_visible_order_after_switch_or_replacement() {
         let mut app = App { panel: Panel::Discover, ..App::default() };
-        app.shelves[0].tracks = rows("ABC");
-        app.shelves[1].tracks = rows("DBE");
+        app.releases.tracks = rows("ABC");
         app.action(Action::Row(1));
-        app.action(Action::Mode(1));
+        app.releases.tracks = rows("DBE");
+        app.follow_visible_track();
         assert_eq!(app.upcoming().unwrap().title, "E");
         app.action(Action::Next);
         assert_eq!(title(&app), "E");
-        app.shelves[1].tracks = rows("FGH");
+        app.releases.tracks = rows("FGH");
         app.finish(State::Ended);
         assert_eq!(title(&app), "F");
         app.favorites.tracks = rows("IFJ");
@@ -878,18 +838,13 @@ mod tests {
     }
 
     #[test]
-    fn category_buttons_and_hearts_are_distinct() {
-        let mut app = App { panel: Panel::Discover, detail: Detail::Categories, ..App::default() };
-        for i in 0..MODES.len() {
-            let [x, y, w, h] = category_rect(i);
-            assert!(app.hit(((x+w/2.)*fp::SCALE) as i32, ((y+h/2.)*fp::SCALE) as i32) == Some(Action::Mode(i)));
-        }
-        app.detail = Detail::None;
-        app.shelves[0].tracks = catalog::starter(0);
+    fn heart_and_row_are_distinct() {
+        let mut app = App { panel: Panel::Discover, ..App::default() };
+        app.releases.tracks = rows("ABC");
         assert!(app.hit(640, 600) == Some(Action::Favorite(0)));
         assert!(app.hit(180, 600) == Some(Action::Row(0)));
-        let data = serde_json::to_vec(&app.shelves[0].tracks).unwrap();
+        let data = serde_json::to_vec(&app.releases.tracks).unwrap();
         app.favorites.tracks = serde_json::from_slice(&data).unwrap();
-        assert!(app.is_favorite(&app.shelves[0].tracks[0]));
+        assert!(app.is_favorite(&app.releases.tracks[0]));
     }
 }

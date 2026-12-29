@@ -1,31 +1,30 @@
 # Tune Drift
 
-A music player for VioletOS. Browse CC0 recordings from Freesound through Openverse, or bring a direct HTTPS link to an MP3 or WAV file you have permission to download.
+Tune Drift for VioletOS plays public [Swim Club releases](https://audius.co/swimclub). Tune Drift Studio is a separate Apple silicon Mac app for making the songs.
 
-## Install
+## Create a song
 
-Look for **tunedrift** by **nskpaun** in the Violet App Store on an AArch64 phone. You can also find the [latest release](https://github.com/nskpaun/tunedrift/releases/latest) here.
+Run `./studio/build.sh` with Xcode installed on macOS 14 or newer. Open `studio/build/Tune Drift Studio.app`. The app expects a local [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) checkout at `~/ACE-Step-1.5` with its synced Python environment in `.venv`, ffmpeg on PATH, and these checkpoints installed under `checkpoints/`:
 
-## Playback and favorites
+- `acestep-v15-xl-turbo`
+- `acestep-5Hz-lm-1.7B`
+- `Qwen3-Embedding-0.6B`
+- `vae`
 
-- Tap a title to play the list in order. Tune Drift advances across pages and repeats the list when it reaches the end. A single track repeats. Pause stops automatic playback until you resume.
-- **Up next** shows the song that both automatic playback and **Next** will play. Opening a list that shows the current song follows its order. Browsing a different category without that song keeps your queue. Loading a fresh batch in the playing category starts at the first result if the current song is absent.
-- Tap a heart to add or remove a favorite without interrupting playback. Open **Favorites** to play those tracks together. Online favorites still need a connection. Use **Save for offline** to download a copy.
-- In **Discover**, tap **Categories** for Mix, Ambient, Beats, AI search, Piano, Jazz, Guitar, Electronic, Classical, Hip hop, Rock, and Cinematic. These are search terms. Results depend on available CC0 recordings.
-- The player skips unavailable recordings and stops if an entire list fails. Listening to online tracks uses data, including on repeats.
+The instrumental preset follows [RoseOS PR 906](https://github.com/Immortal-Protocols/RoseOS-1/pull/906). Each render starts a fresh process with MLX, thinking enabled, eight diffusion steps, guidance 1.0, fixed seed, 4/4 time and no CPU offload. Close other memory-intensive models before rendering. Try 30 seconds before attempting a long arrangement.
 
-## Listen offline
+Enter a title and describe the sound, then choose tempo, key, duration and seed. For vocals, select English vocals and add your own lyrics. Click **Generate song**. Each successful render saves an MP3 and a JSON settings file under `~/Music/Tune Drift`. Select a recording to listen or reuse its settings. The model revision and parameters are recorded for reference. Results can vary between machines.
 
-1. Open **Discover** to browse recordings or choose **Download from a link**.
-2. Select a track and choose **Save for offline**.
-3. Open **Library** to play saved audio without a connection.
+## Publish
 
-Tune Drift keeps downloads in its own library. It cannot browse files saved by other apps. Online discovery depends on Openverse and Freesound availability. Direct links must point to audio files. Web pages and streaming service links will not work.
+Choose **Upload on Audius**. Studio opens the Audius upload page in Chrome (or the default browser if Chrome is unavailable) and selects the MP3 in Finder. Drag it onto the page. Verify the signed-in profile is **@swimclub**, review the title, artwork and permissions, and publish publicly with free streaming enabled. Only publish material you have permission to share. Studio stores no Audius credentials. Share the resulting Audius track link.
 
-## Permissions
+## Listen on VioletOS
 
-Tune Drift needs network access for discovery and downloads, and audio output for playback. No recordings are bundled with the app.
+Open **Discover** or tap **Refresh** after Audius finishes processing and indexing. The catalog uses Audius's public profile endpoint and excludes private, gated and non-streamable results. Tap a song for playback or a heart to save a favorite. Next and autoplay follow the current batch. Use **More releases** to browse further. Audius favorites require a connection. This player supports MP3 streams under 64 MiB.
 
-## Build from source
+**Library** retains previous downloads and accepts direct HTTPS MP3 or WAV links you have permission to save. Audius page links are for sharing, not direct downloads. Existing Freesound favorites remain available.
 
-Use a Violet Agent Rust workspace with the Violet SDK and the offline Symphonia MP3, WAV and PCM dependencies. Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` in that workspace. From the workspace root, run `./build tunedrift`. Install the resulting program through Violet Agent with the permission manifest intact.
+## Build the phone app
+
+Copy `Cargo.toml`, `app.txt`, `manifest.txt` and `src/` into `apps/tunedrift/` in a Violet Agent Rust workspace. Run `./build tunedrift` there, or use Violet Agent's Rust app builder. Install through Violet Agent with the net and audio-out permissions intact. Run `cargo test -p tunedrift` from the workspace with a host Rust compiler. The phone package does not include the Mac app, models, profile artwork or recordings.

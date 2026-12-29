@@ -167,6 +167,7 @@ pub fn favorites() -> io::Result<Vec<Track>> {
     let mut list: Vec<Track> = serde_json::from_slice(&bytes)?;
     list.retain(|track| match &track.source {
         Source::Local(path) => path.parent() == Some(Path::new(DOWNLOADS)) && path.is_file(),
+        Source::Audius { id } => catalog::valid_id(id),
         Source::Freesound { url, .. } => url.starts_with("https://cdn.freesound.org/previews/"),
     });
     Ok(list)
