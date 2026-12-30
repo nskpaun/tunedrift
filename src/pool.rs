@@ -8,6 +8,8 @@ const DIM: u32 = 0xffa2b9b3;
 const TILE: u32 = 0xff22453f;
 const ALERT: u32 = 0xffffb799;
 const SCALE: f32 = fp::SCALE;
+pub const COVER: f32 = 49.;
+pub const COVER_RADIUS: f32 = 7.;
 
 fn style(size: f32, strong: bool) -> fp::Style {
     fp::Style { size, line: size + 5., weight: if strong { 500 } else { 400 },
@@ -149,20 +151,25 @@ impl View<'_> {
         }
     }
 
-    fn feed(&mut self,app:&App) {
+    fn feed(&mut self,app:&App,indices:&[usize]) {
         let shelf=app.shelf();
         let offset=shelf.scroll.shown();
         let top=ROW_TOP-offset;
         let height=app.list_height();
-        let indices=app.results();
         let clip=self.c.clip();
         self.c.set_clip(clip.intersect(st::rect(0.,ROW_TOP,360.,height)));
+        // Text is set on whole points at rest, then moves with its row by whole device pixels.
+        // Without this it steps two pixels at a time beside artwork that moves by one.
+        let shift=self.c.shift_by(-fp::px(offset));
         if top+app.header()>=ROW_TOP { self.header(app,top,indices.len()); }
         if indices.is_empty() && !app.editing && app.query.is_empty() && app.panel!=Panel::Discover {
             let (line,icon) = if app.panel==Panel::Library { ("Tap + to download a song from a link","download") }
                 else { ("Tap a heart to save a song here","heart") };
+            let shift=self.c.shift_y();
+            self.c.set_shift_y(0);
             self.icon(icon,180.,315.,45.,MINT);
             self.center(line,180.,365.,328.,15.,DIM);
+            self.c.set_shift_y(shift);
         }
         for slot in app.visible(indices.len()) {
             let index=indices[slot];
@@ -171,14 +178,15 @@ impl View<'_> {
             let y=top+app.header()+slot as f32*ROW_HEIGHT;
             let (album,art)=stage::release(track);
             if self.held==Some(Action::Row(index)) { self.tile(10.,y-4.,340.,57.,12.,TILE); }
-            self.picture(art,20.,y,49.,7.);
+            self.picture(art,20.,y,COVER,COVER_RADIUS);
             let width=if track.duration>0 {164.} else {210.};
             self.text(&track.title,82.,y+4.,width,15.,if current { MINT } else { INK },true);
             self.text(album,82.,y+25.,width,12.,DIM,false);
             if track.duration>0 { self.f.label_end(self.c,style(12.,false),&time(track.duration/1000),291.,y+16.,DIM); }
             self.heart(324.,y+24.,app.is_favorite(track) ^ (self.held==Some(Action::Favorite(index))));
         }
-        let limit=app.limit();
+        self.c.set_shift_y(shift);
+        let limit=app.limit(indices.len());
         if limit>0. && (shelf.scroll.moving() || shelf.scroll.tracking()) {
             let h=(height*height/(height+limit)).max(25.);
             self.tile(354.,ROW_TOP+(height-h)*(offset/limit).clamp(0.,1.),2.,h,1.,DIM);
@@ -186,7 +194,7 @@ impl View<'_> {
         self.c.set_clip(clip);
     }
 
-    fn home(&mut self, app:&App, key_fonts:&Fonts) {
+    fn home(&mut self, app:&App, key_fonts:&Fonts, rows:&[usize]) {
         if app.editing || !app.query.is_empty() {
             self.tile(14.,36.,332.,44.,16.,TILE);
             self.icon("search",36.,58.,18.,MINT);
@@ -202,7 +210,7 @@ impl View<'_> {
             }
             self.icon("search",327.,58.,21.,INK);
         }
-        self.feed(app);
+        self.feed(app,rows);
         if app.editing { app.keys.draw(self.c,key_fonts); return; }
         if let Some(track)=app.track() { self.mini(app,track); }
         if let Some(error)=app.favorite_error {
@@ -281,10 +289,11 @@ impl View<'_> {
     }
 }
 
-pub fn draw(c:&mut Canvas, f:&Typography, key_fonts:&Fonts, app:&App, held:Option<Action>) {
+/// `rows` is `app.results()`, worked out once for the frame.
+pub fn draw(c:&mut Canvas, f:&Typography, key_fonts:&Fonts, app:&App, rows:&[usize], held:Option<Action>) {
     c.fill(c.bounds(),BG);
     let mut v=View{ c,f,held };
-    if app.detail==Detail::None {v.home(app,key_fonts)} else {v.detail(app,key_fonts)}
+    if app.detail==Detail::None {v.home(app,key_fonts,rows)} else {v.detail(app,key_fonts)}
     fp::home_indicator(v.c);
 }
 
@@ -332,6 +341,8 @@ pub fn hit(app:&App,x:f32,y:f32)->Option<Action> {
     }
     if pos<app.header() || !(8. ..352.).contains(&x) {return None;}
     let row=((pos-app.header())/ROW_HEIGHT) as usize;
-    let index=*app.results().get(row)?;
+    let index=if app.query.is_empty() {
+        (row<app.shelf().tracks.len()).then_some(row)?
+    } else { *app.results().get(row)? };
     Some(if x>=300. {Action::Favorite(index)} else {Action::Row(index)})
 }
